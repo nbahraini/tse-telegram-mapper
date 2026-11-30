@@ -1,0 +1,3 @@
+/target
+# Decoded from assets/*.ttf.b64 by build.rs on first build
+assets/*.ttf

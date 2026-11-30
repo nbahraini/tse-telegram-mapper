@@ -1,0 +1,25 @@
+[package]
+name = "tse-telegram-mapper"
+version = "0.1.0"
+edition = "2021"
+description = "Modular tool to monitor Telegram channel crypto0commander, extract Iranian stock symbols, fetch TSE data, and map to TradingView-compatible analysis"
+
+[dependencies]
+tokio = { version = "1", features = ["full", "rt-multi-thread"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+scraper = "0.20"
+regex = "1.11"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+urlencoding = "2"
+
+# GUI
+eframe = "0.29"
+egui_plot = "0.29"
+
+[profile.release]
+lto = true
+codegen-units = 1
