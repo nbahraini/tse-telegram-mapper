@@ -1,6 +1,6 @@
 [package]
 name = "tse-telegram-mapper"
-version = "0.1.0"
+version = "2.0.0"
 edition = "2021"
 description = "Modular tool to monitor Telegram channel crypto0commander, extract Iranian stock symbols, fetch TSE data, and map to TradingView-compatible analysis"
 
