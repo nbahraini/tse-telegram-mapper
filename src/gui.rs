@@ -1,5 +1,5 @@
 use eframe::egui;
-use egui_plot::{Bar, BarChart, HLine, Legend, Line, Plot, PlotPoint, PlotPoints, Polygon, Text};
+use egui_plot::{Bar, BarChart, HLine, Line, Plot, PlotBounds, PlotPoint, PlotPoints, Polygon, Text};
 use std::sync::Arc;
 use tokio::runtime::Runtime;
 
@@ -57,6 +57,13 @@ enum ChartType {
     HeikinAshi,
 }
 
+#[derive(PartialEq, Clone, Copy)]
+enum RightPanel {
+    None,
+    Symbols,
+    Indicators,
+}
+
 #[derive(Clone, Copy)]
 enum Drawn {
     HLine(f64),
@@ -109,6 +116,9 @@ pub struct AppState {
     tool: Tool,
     drawings: Vec<Drawn>,
     pending: Option<[f64; 2]>,
+    right_panel: RightPanel,
+    range: Option<usize>,
+    reset_view: bool,
     // Backtester
     show_backtest: bool,
     bt_strategy: Strategy,
@@ -147,6 +157,9 @@ impl Default for AppState {
             tool: Tool::Cursor,
             drawings: Vec::new(),
             pending: None,
+            right_panel: RightPanel::None,
+            range: None,
+            reset_view: false,
             show_backtest: false,
             bt_strategy: Strategy::SmaCross,
             bt_result: None,
@@ -156,6 +169,69 @@ impl Default for AppState {
 
 fn series_points(series: &[(usize, f64)]) -> PlotPoints {
     series.iter().map(|&(i, v)| [i as f64, v]).collect()
+}
+
+fn series_points_from(series: &[(usize, f64)], start: usize) -> PlotPoints {
+    series
+        .iter()
+        .filter(|&&(i, _)| i >= start)
+        .map(|&(i, v)| [i as f64, v])
+        .collect()
+}
+
+/// Thousands-separated number, TradingView axis style (43,917).
+fn fmt_num(v: f64) -> String {
+    let neg = v < 0.0;
+    let a = v.abs();
+    let int_part = a.trunc() as i64;
+    let digits = int_part.to_string();
+    let mut out = String::new();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    let frac = a - int_part as f64;
+    let body = if frac > 0.005 {
+        format!("{}.{:02}", out, (frac * 100.0).round() as i64)
+    } else {
+        out
+    };
+    if neg {
+        format!("-{body}")
+    } else {
+        body
+    }
+}
+
+const TV_BLACK: egui::Color32 = egui::Color32::from_rgb(13, 14, 19);
+const TV_PANEL: egui::Color32 = egui::Color32::from_rgb(19, 23, 34);
+const TV_BLUE: egui::Color32 = egui::Color32::from_rgb(41, 98, 255);
+const TV_TEXT: egui::Color32 = egui::Color32::from_rgb(209, 212, 220);
+
+fn install_tv_theme(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = TV_PANEL;
+    visuals.window_fill = TV_PANEL;
+    visuals.extreme_bg_color = egui::Color32::from_rgb(42, 46, 57);
+    visuals.faint_bg_color = egui::Color32::from_rgb(30, 34, 45);
+    visuals.override_text_color = Some(TV_TEXT);
+    visuals.selection.bg_fill = TV_BLUE;
+    visuals.selection.stroke = egui::Stroke::new(1.0, TV_BLUE);
+    visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(42, 46, 57);
+    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(54, 60, 78);
+    visuals.widgets.active.bg_fill = TV_BLUE;
+    ctx.set_visuals(visuals);
+}
+
+fn rail_button(ui: &mut egui::Ui, label: &str, selected: bool) -> bool {
+    let mut btn = egui::Button::new(egui::RichText::new(label).size(15.0))
+        .min_size(egui::vec2(42.0, 42.0));
+    if selected {
+        btn = btn.fill(TV_BLUE);
+    }
+    ui.add(btn).clicked()
 }
 
 /// A text field for the symbol input that renders Persian correctly.
@@ -256,6 +332,13 @@ fn symbol_text_edit(ui: &mut egui::Ui, text: &mut String) -> bool {
 }
 
 impl AppState {
+    fn view_start(&self) -> usize {
+        match self.range {
+            Some(n) => self.bars.len().saturating_sub(n),
+            None => 0,
+        }
+    }
+
     fn highs(&self) -> Vec<f64> {
         self.bars.iter().map(|b| b.high).collect()
     }
@@ -269,170 +352,379 @@ impl AppState {
 
 impl eframe::App for AppState {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        egui::TopBottomPanel::top("top_panel").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("TSE Telegram Mapper — Local TradingView-style");
-                ui.separator();
-                ui.label("Symbol:");
-                let submitted = symbol_text_edit(ui, &mut self.symbol_input);
-                if submitted || ui.button("Load Chart").clicked() {
-                    let sym = self.symbol_input.trim().to_string();
-                    if !sym.is_empty() {
-                        self.load_symbol(sym);
-                    }
-                }
-                if ui.button("Scan Channel").clicked() {
-                    self.scan_channel();
-                }
-                ui.separator();
-                ui.toggle_value(&mut self.show_backtest, "Strategy Tester");
-            });
-            ui.label(rtl::visual(&self.status));
-        });
+        let black_frame = egui::Frame::none()
+            .fill(TV_BLACK)
+            .inner_margin(egui::Margin::symmetric(8.0, 5.0));
 
-        egui::SidePanel::left("side_panel").resizable(true).show(ctx, |ui| {
-            ui.heading("Channel Symbols");
-            ui.separator();
-            if self.channel_symbols.is_empty() {
-                ui.label("Click 'Scan Channel' to load recent symbols from @crypto0commander");
-            } else {
-                let mut to_load: Option<String> = None;
-                for (sym, count) in &self.channel_symbols {
-                    if ui
-                        .selectable_label(false, format!("#{} ({})", rtl::visual(sym), count))
-                        .clicked()
-                    {
-                        to_load = Some(sym.clone());
-                    }
-                }
-                if let Some(sym) = to_load {
-                    self.symbol_input = sym.clone();
-                    self.load_symbol(sym);
-                }
-            }
-        });
-
-        // TradingView-style right panel: chart type, drawing tools, indicators.
-        egui::SidePanel::right("tools_panel")
-            .resizable(true)
-            .default_width(215.0)
+        // ---------- top bar (black, TradingView style) ----------
+        egui::TopBottomPanel::top("top_panel")
+            .frame(black_frame)
             .show(ctx, |ui| {
-                ui.heading("Chart");
-                ui.separator();
-                ui.selectable_value(&mut self.chart_type, ChartType::Candles, "Candlestick");
-                ui.selectable_value(&mut self.chart_type, ChartType::HeikinAshi, "Heikin Ashi");
-                ui.selectable_value(&mut self.chart_type, ChartType::Line, "Line");
-                ui.selectable_value(&mut self.chart_type, ChartType::Area, "Area");
-                ui.checkbox(&mut self.show_volume, "Volume");
-                ui.separator();
-                ui.heading("Tools");
-                ui.separator();
-                ui.selectable_value(&mut self.tool, Tool::Cursor, "Cursor");
-                ui.selectable_value(&mut self.tool, Tool::Crosshair, "Crosshair");
-                ui.selectable_value(&mut self.tool, Tool::HLine, "Horizontal Line");
-                ui.selectable_value(&mut self.tool, Tool::VLine, "Vertical Line");
-                ui.selectable_value(&mut self.tool, Tool::TrendLine, "Trend Line");
-                ui.selectable_value(&mut self.tool, Tool::Rectangle, "Rectangle");
-                ui.selectable_value(&mut self.tool, Tool::Fib, "Fibonacci Retracement");
-                ui.selectable_value(&mut self.tool, Tool::Measure, "Measure (price / bars)");
                 ui.horizontal(|ui| {
-                    if ui.button("Undo").clicked() {
-                        self.drawings.pop();
-                        self.pending = None;
+                    let submitted = symbol_text_edit(ui, &mut self.symbol_input);
+                    if submitted
+                        || ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Load").strong(),
+                                )
+                                .fill(TV_BLUE),
+                            )
+                            .clicked()
+                    {
+                        let sym = self.symbol_input.trim().to_string();
+                        if !sym.is_empty() {
+                            self.load_symbol(sym);
+                        }
                     }
-                    if ui.button("Clear drawings").clicked() {
-                        self.drawings.clear();
-                        self.pending = None;
+                    ui.separator();
+                    ui.label(egui::RichText::new("1D").strong());
+                    ui.label(match self.chart_type {
+                        ChartType::Candles => "Candles",
+                        ChartType::HeikinAshi => "Heikin Ashi",
+                        ChartType::Line => "Line",
+                        ChartType::Area => "Area",
+                    });
+                    ui.separator();
+                    if ui.button("Indicators").clicked() {
+                        self.right_panel = if self.right_panel == RightPanel::Indicators {
+                            RightPanel::None
+                        } else {
+                            RightPanel::Indicators
+                        };
                     }
+                    if ui.button("Scan Channel").clicked() {
+                        self.scan_channel();
+                        self.right_panel = RightPanel::Symbols;
+                    }
+                    ui.toggle_value(&mut self.show_backtest, "Strategy Tester");
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if let Some(p) = self.last_price {
+                                ui.label(
+                                    egui::RichText::new(fmt_num(p))
+                                        .strong()
+                                        .color(egui::Color32::WHITE),
+                                );
+                            }
+                            if !self.current_symbol.is_empty() {
+                                ui.label(rtl::visual(&format!(
+                                    "{} — {}",
+                                    self.current_symbol, self.name
+                                )));
+                            }
+                        },
+                    );
                 });
-                ui.separator();
-                ui.heading("Indicators");
-                ui.separator();
-                ui.checkbox(&mut self.show_sma20, "SMA 20");
-                ui.checkbox(&mut self.show_sma50, "SMA 50");
-                ui.checkbox(&mut self.show_ema20, "EMA 20");
-                ui.checkbox(&mut self.show_bollinger, "Bollinger Bands (20, 2)");
-                ui.checkbox(&mut self.show_vwap, "VWAP (session-less, cumulative)");
-                ui.checkbox(&mut self.show_donchian, "Donchian Channels (20)");
-                ui.checkbox(&mut self.show_pivots, "Pivot Points (prev. day)");
-                ui.checkbox(&mut self.show_rsi, "RSI (14)");
-                ui.checkbox(&mut self.show_macd, "MACD (12, 26, 9)");
-                ui.checkbox(&mut self.show_stoch, "Stochastic (14, 3)");
-                ui.checkbox(&mut self.show_cci, "CCI (20) + Williams %R (14)");
-                ui.checkbox(&mut self.show_obv, "OBV");
-                ui.checkbox(&mut self.show_atr, "ATR (14)");
-                ui.separator();
-                ui.label("Drag the chart to pan, scroll to zoom.");
-                ui.label("With a drawing tool selected, click on the chart to draw.");
             });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if !self.current_symbol.is_empty() {
-                ui.horizontal(|ui| {
-                    ui.heading(rtl::visual(&format!(
-                        "{} — {}",
-                        self.current_symbol, self.name
-                    )));
-                    if let Some(p) = self.last_price {
-                        ui.label(format!("Last: {:.0}", p));
+        // ---------- left rail: drawing tools ----------
+        egui::SidePanel::left("tool_rail")
+            .frame(egui::Frame::none().fill(TV_BLACK).inner_margin(6.0))
+            .resizable(false)
+            .exact_width(54.0)
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    if rail_button(ui, "\u{2316}", self.tool == Tool::Cursor) {
+                        self.tool = Tool::Cursor;
                     }
-                    if let Some(rsi) = self.rsi {
-                        ui.colored_label(
-                            if rsi >= 70.0 {
-                                egui::Color32::RED
-                            } else if rsi <= 30.0 {
-                                egui::Color32::GREEN
-                            } else {
-                                egui::Color32::YELLOW
-                            },
-                            format!("RSI(14): {:.1} [{}]", rsi, rsi_zone(rsi)),
-                        );
+                    if rail_button(ui, "+", self.tool == Tool::Crosshair) {
+                        self.tool = Tool::Crosshair;
+                    }
+                    if rail_button(ui, "/", self.tool == Tool::TrendLine) {
+                        self.tool = Tool::TrendLine;
+                    }
+                    if rail_button(ui, "\u{2015}", self.tool == Tool::HLine) {
+                        self.tool = Tool::HLine;
+                    }
+                    if rail_button(ui, "|", self.tool == Tool::VLine) {
+                        self.tool = Tool::VLine;
+                    }
+                    if rail_button(ui, "Rect", self.tool == Tool::Rectangle) {
+                        self.tool = Tool::Rectangle;
+                    }
+                    if rail_button(ui, "Fib", self.tool == Tool::Fib) {
+                        self.tool = Tool::Fib;
+                    }
+                    if rail_button(ui, "\u{394}", self.tool == Tool::Measure) {
+                        self.tool = Tool::Measure;
                     }
                 });
-                ui.separator();
+                ui.with_layout(
+                    egui::Layout::bottom_up(egui::Align::Center),
+                    |ui| {
+                        if rail_button(ui, "\u{d7}", false) {
+                            self.drawings.clear();
+                            self.pending = None;
+                        }
+                        if rail_button(ui, "\u{21a9}", false) {
+                            self.drawings.pop();
+                            self.pending = None;
+                        }
+                    },
+                );
+            });
 
-                if !self.prices.is_empty() {
-                    self.price_chart(ui);
-                    if self.show_volume {
-                        self.volume_chart(ui);
+        // ---------- right rail: panel toggles ----------
+        egui::SidePanel::right("right_rail")
+            .frame(egui::Frame::none().fill(TV_BLACK).inner_margin(6.0))
+            .resizable(false)
+            .exact_width(54.0)
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    if rail_button(ui, "\u{2630}", self.right_panel == RightPanel::Symbols) {
+                        self.right_panel = if self.right_panel == RightPanel::Symbols {
+                            RightPanel::None
+                        } else {
+                            RightPanel::Symbols
+                        };
                     }
-                    if self.show_rsi {
-                        self.rsi_chart(ui);
+                    if rail_button(ui, "fx", self.right_panel == RightPanel::Indicators) {
+                        self.right_panel = if self.right_panel == RightPanel::Indicators {
+                            RightPanel::None
+                        } else {
+                            RightPanel::Indicators
+                        };
                     }
-                    if self.show_stoch {
-                        self.stoch_chart(ui);
+                    if rail_button(ui, "BT", self.show_backtest) {
+                        self.show_backtest = !self.show_backtest;
                     }
-                    if self.show_cci {
-                        self.cci_chart(ui);
+                });
+            });
+
+        // ---------- right content panel ----------
+        if self.right_panel != RightPanel::None {
+            egui::SidePanel::right("content_panel")
+                .resizable(true)
+                .default_width(225.0)
+                .show(ctx, |ui| match self.right_panel {
+                    RightPanel::Symbols => {
+                        ui.heading("Channel Symbols");
+                        ui.separator();
+                        if ui.button("Scan Channel").clicked() {
+                            self.scan_channel();
+                        }
+                        ui.separator();
+                        if self.channel_symbols.is_empty() {
+                            ui.label("No symbols yet — scan @crypto0commander to load recent symbols.");
+                        } else {
+                            let mut to_load: Option<String> = None;
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                for (sym, count) in &self.channel_symbols {
+                                    if ui
+                                        .selectable_label(
+                                            false,
+                                            format!("#{} ({})", rtl::visual(sym), count),
+                                        )
+                                        .clicked()
+                                    {
+                                        to_load = Some(sym.clone());
+                                    }
+                                }
+                            });
+                            if let Some(sym) = to_load {
+                                self.symbol_input = sym.clone();
+                                self.load_symbol(sym);
+                            }
+                        }
                     }
-                    if self.show_macd {
-                        self.macd_chart(ui);
+                    RightPanel::Indicators => {
+                        ui.heading("Chart");
+                        ui.separator();
+                        ui.selectable_value(&mut self.chart_type, ChartType::Candles, "Candlestick");
+                        ui.selectable_value(&mut self.chart_type, ChartType::HeikinAshi, "Heikin Ashi");
+                        ui.selectable_value(&mut self.chart_type, ChartType::Line, "Line");
+                        ui.selectable_value(&mut self.chart_type, ChartType::Area, "Area");
+                        ui.checkbox(&mut self.show_volume, "Volume");
+                        ui.separator();
+                        ui.heading("Indicators");
+                        ui.separator();
+                        ui.checkbox(&mut self.show_sma20, "SMA 20");
+                        ui.checkbox(&mut self.show_sma50, "SMA 50");
+                        ui.checkbox(&mut self.show_ema20, "EMA 20");
+                        ui.checkbox(&mut self.show_bollinger, "Bollinger Bands (20, 2)");
+                        ui.checkbox(&mut self.show_vwap, "VWAP (cumulative)");
+                        ui.checkbox(&mut self.show_donchian, "Donchian Channels (20)");
+                        ui.checkbox(&mut self.show_pivots, "Pivot Points (prev. day)");
+                        ui.checkbox(&mut self.show_rsi, "RSI (14)");
+                        ui.checkbox(&mut self.show_macd, "MACD (12, 26, 9)");
+                        ui.checkbox(&mut self.show_stoch, "Stochastic (14, 3)");
+                        ui.checkbox(&mut self.show_cci, "CCI (20) + Williams %R (14)");
+                        ui.checkbox(&mut self.show_obv, "OBV");
+                        ui.checkbox(&mut self.show_atr, "ATR (14)");
+                        ui.separator();
+                        ui.label("Drag the chart to pan, scroll to zoom.");
+                        ui.label("Pick a tool on the left rail, then click the chart to draw.");
                     }
-                    if self.show_obv {
-                        self.obv_chart(ui);
+                    RightPanel::None => {}
+                });
+        }
+
+        // ---------- bottom bar: ranges + status ----------
+        egui::TopBottomPanel::bottom("bottom_bar")
+            .frame(black_frame)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    for (label, range) in [
+                        ("1M", Some(22usize)),
+                        ("3M", Some(66)),
+                        ("6M", Some(132)),
+                        ("All", None),
+                    ] {
+                        let selected = self.range == range;
+                        let mut btn = egui::Button::new(label);
+                        if selected {
+                            btn = btn.fill(TV_BLUE);
+                        }
+                        if ui.add(btn).clicked() {
+                            self.range = range;
+                            self.reset_view = true;
+                        }
                     }
-                    if self.show_atr {
-                        self.atr_chart(ui);
+                    ui.separator();
+                    ui.label(egui::RichText::new(rtl::visual(&self.status)).small());
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if let Some(d) = self.dates.last() {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} bars · last {}",
+                                        self.bars.len(),
+                                        d
+                                    ))
+                                    .small(),
+                                );
+                            }
+                        },
+                    );
+                });
+            });
+
+        // ---------- central chart area (white, TradingView style) ----------
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(egui::Color32::WHITE).inner_margin(8.0))
+            .show(ctx, |ui| {
+                // Light visuals for the chart area only.
+                let v = ui.visuals_mut();
+                v.override_text_color = Some(egui::Color32::from_rgb(19, 23, 34));
+                v.panel_fill = egui::Color32::WHITE;
+                v.extreme_bg_color = egui::Color32::WHITE;
+                v.faint_bg_color = egui::Color32::from_rgb(240, 243, 250);
+                v.widgets.noninteractive.bg_stroke =
+                    egui::Stroke::new(1.0, egui::Color32::from_rgb(224, 227, 235));
+                v.widgets.noninteractive.fg_stroke =
+                    egui::Stroke::new(1.0, egui::Color32::from_rgb(120, 126, 140));
+
+                if !self.current_symbol.is_empty() {
+                    // TradingView-style legend header
+                    if let Some(last) = self.bars.last() {
+                        ui.label(
+                            egui::RichText::new(rtl::visual(&format!(
+                                "{} · 1D · TSE — {}",
+                                self.current_symbol, self.name
+                            )))
+                            .size(15.0)
+                            .strong(),
+                        );
+                        let prev_close = if self.bars.len() >= 2 {
+                            self.bars[self.bars.len() - 2].close
+                        } else {
+                            last.open
+                        };
+                        let change = last.close - prev_close;
+                        let pct = if prev_close != 0.0 {
+                            change / prev_close * 100.0
+                        } else {
+                            0.0
+                        };
+                        let chg_color = if change >= 0.0 { GREEN } else { RED };
+                        ui.horizontal(|ui| {
+                            ui.label(format!("O {}", fmt_num(last.open)));
+                            ui.label(format!("H {}", fmt_num(last.high)));
+                            ui.label(format!("L {}", fmt_num(last.low)));
+                            ui.label(format!("C {}", fmt_num(last.close)));
+                            ui.colored_label(
+                                chg_color,
+                                format!("{} ({:+.2}%)", fmt_num(change), pct),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Vol {}",
+                                    fmt_num(last.volume)
+                                ))
+                                .color(egui::Color32::from_rgb(120, 126, 140)),
+                            );
+                            if let Some(rsi) = self.rsi {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(126, 87, 194),
+                                    format!("RSI(14) {:.1} [{}]", rsi, rsi_zone(rsi)),
+                                );
+                            }
+                        });
+                    }
+
+                    if !self.prices.is_empty() {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            self.price_chart(ui);
+                            if self.show_volume {
+                                self.volume_chart(ui);
+                            }
+                            if self.show_rsi {
+                                self.rsi_chart(ui);
+                            }
+                            if self.show_stoch {
+                                self.stoch_chart(ui);
+                            }
+                            if self.show_cci {
+                                self.cci_chart(ui);
+                            }
+                            if self.show_macd {
+                                self.macd_chart(ui);
+                            }
+                            if self.show_obv {
+                                self.obv_chart(ui);
+                            }
+                            if self.show_atr {
+                                self.atr_chart(ui);
+                            }
+                        });
+                    } else {
+                        ui.label("No price data loaded yet.");
                     }
                 } else {
-                    ui.label("No price data loaded yet.");
+                    ui.centered_and_justified(|ui| {
+                        ui.label(rtl::visual(
+                            "Enter a symbol (e.g. خودرو or فملی) or scan the Telegram channel.",
+                        ));
+                    });
                 }
-            } else {
-                ui.centered_and_justified(|ui| {
-                    ui.label(rtl::visual(
-                        "Enter a symbol (e.g. خودرو or فملی) or scan the Telegram channel.",
-                    ));
-                });
-            }
-        });
+            });
 
+        self.reset_view = false;
         self.backtest_window(ctx);
     }
 }
 
-fn draw_candles(plot_ui: &mut egui_plot::PlotUi, candles: &[(f64, f64, f64, f64)]) {
-    for (i, &(o, h, l, c)) in candles.iter().enumerate() {
-        let x = i as f64;
+fn fix_x_bounds(plot_ui: &mut egui_plot::PlotUi, start: usize, end: usize, reset: bool) {
+    if !reset {
+        return;
+    }
+    let b = plot_ui.plot_bounds();
+    plot_ui.set_plot_bounds(PlotBounds::from_min_max(
+        [start as f64 - 1.0, b.min()[1]],
+        [end as f64 + 0.5, b.max()[1]],
+    ));
+}
+
+fn draw_candles(
+    plot_ui: &mut egui_plot::PlotUi,
+    candles: &[(f64, f64, f64, f64)],
+    start: usize,
+) {
+    for (j, &(o, h, l, c)) in candles.iter().enumerate() {
+        let x = (start + j) as f64;
         let color = if c >= o { GREEN } else { RED };
         plot_ui.line(
             Line::new(PlotPoints::from(vec![[x, l], [x, h]]))
@@ -483,6 +775,8 @@ impl AppState {
         let pending = self.pending;
         let mut action: Option<DrawAction> = None;
 
+        let start = self.view_start();
+        let reset = self.reset_view;
         let bars = &self.bars;
         let prices = &self.prices;
         let dates = &self.dates;
@@ -510,14 +804,34 @@ impl AppState {
         let min_price = prices.iter().cloned().fold(f64::MAX, f64::min);
 
         Plot::new("price_plot")
-            .height(300.0)
-            .legend(Legend::default())
+            .height(340.0)
+            .x_axis_formatter(move |mark, _| {
+                let i = mark.value.round() as i64;
+                if i >= 0 && (i as usize) < dates.len() {
+                    dates[i as usize].clone()
+                } else {
+                    String::new()
+                }
+            })
+            .y_axis_formatter(|mark, _| fmt_num(mark.value))
             .show(ui, |plot_ui| {
+                if reset && !bars.is_empty() {
+                    let lo = bars[start..].iter().map(|b| b.low)
+                        .fold(f64::MAX, f64::min);
+                    let hi = bars[start..].iter().map(|b| b.high)
+                        .fold(f64::MIN, f64::max);
+                    let pad = (hi - lo) * 0.06 + 1.0;
+                    plot_ui.set_plot_bounds(PlotBounds::from_min_max(
+                        [start as f64 - 1.0, lo - pad],
+                        [(bars.len() - 1) as f64 + 1.0, hi + pad],
+                    ));
+                }
                 match chart_type {
                     ChartType::Line | ChartType::Area => {
                         let points: PlotPoints = prices
                             .iter()
                             .enumerate()
+                            .filter(|(i, _)| *i >= start)
                             .map(|(i, p)| [i as f64, *p])
                             .collect();
                         let mut line = Line::new(points)
@@ -530,27 +844,33 @@ impl AppState {
                         plot_ui.line(line);
                     }
                     ChartType::Candles | ChartType::HeikinAshi => {
-                        draw_candles(plot_ui, &candles);
+                        let from = start.min(candles.len());
+                        draw_candles(plot_ui, &candles[from..], from);
                     }
+                }
+
+                if let Some(last) = bars.last() {
+                    let dir = if last.close >= last.open { GREEN } else { RED };
+                    plot_ui.hline(HLine::new(last.close).color(dir).width(1.0));
                 }
 
                 if show_sma20 {
                     plot_ui.line(
-                        Line::new(series_points(&sma_series(prices, 20)))
+                        Line::new(series_points_from(&sma_series(prices, 20), start))
                             .name("SMA 20")
                             .color(egui::Color32::from_rgb(240, 170, 40)),
                     );
                 }
                 if show_sma50 {
                     plot_ui.line(
-                        Line::new(series_points(&sma_series(prices, 50)))
+                        Line::new(series_points_from(&sma_series(prices, 50), start))
                             .name("SMA 50")
                             .color(egui::Color32::from_rgb(170, 110, 230)),
                     );
                 }
                 if show_ema20 {
                     plot_ui.line(
-                        Line::new(series_points(&ema_series(prices, 20)))
+                        Line::new(series_points_from(&ema_series(prices, 20), start))
                             .name("EMA 20")
                             .color(egui::Color32::from_rgb(60, 180, 220)),
                     );
@@ -558,13 +878,13 @@ impl AppState {
                 if show_bollinger {
                     let (upper, mid, lower) = bollinger_series(prices, 20, 2.0);
                     let band_color = egui::Color32::from_rgb(110, 140, 190);
-                    plot_ui.line(Line::new(series_points(&upper)).name("BB Upper").color(band_color));
-                    plot_ui.line(Line::new(series_points(&mid)).name("BB Mid").color(band_color));
-                    plot_ui.line(Line::new(series_points(&lower)).name("BB Lower").color(band_color));
+                    plot_ui.line(Line::new(series_points_from(&upper, start)).name("BB Upper").color(band_color));
+                    plot_ui.line(Line::new(series_points_from(&mid, start)).name("BB Mid").color(band_color));
+                    plot_ui.line(Line::new(series_points_from(&lower, start)).name("BB Lower").color(band_color));
                 }
                 if show_vwap {
                     plot_ui.line(
-                        Line::new(series_points(&vwap_series(&highs, &lows, prices, &volumes)))
+                        Line::new(series_points_from(&vwap_series(&highs, &lows, prices, &volumes), start))
                             .name("VWAP")
                             .color(egui::Color32::from_rgb(230, 120, 200)),
                     );
@@ -572,9 +892,9 @@ impl AppState {
                 if show_donchian {
                     let (up, lo, mid) = donchian_series(&highs, &lows, 20);
                     let col = egui::Color32::from_rgb(120, 200, 160);
-                    plot_ui.line(Line::new(series_points(&up)).name("Donchian Upper").color(col));
-                    plot_ui.line(Line::new(series_points(&mid)).name("Donchian Mid").color(col));
-                    plot_ui.line(Line::new(series_points(&lo)).name("Donchian Lower").color(col));
+                    plot_ui.line(Line::new(series_points_from(&up, start)).name("Donchian Upper").color(col));
+                    plot_ui.line(Line::new(series_points_from(&mid, start)).name("Donchian Mid").color(col));
+                    plot_ui.line(Line::new(series_points_from(&lo, start)).name("Donchian Lower").color(col));
                 }
                 if show_pivots && bars.len() >= 2 {
                     let prev = &bars[bars.len() - 2];
@@ -660,7 +980,8 @@ impl AppState {
                             };
                             plot_ui.text(Text::new(
                                 PlotPoint::new(coord.x, coord.y),
-                                egui::RichText::new(label).color(egui::Color32::WHITE),
+                                egui::RichText::new(label)
+                                    .color(egui::Color32::from_rgb(19, 23, 34)),
                             ));
                         }
                         Tool::TrendLine | Tool::Rectangle | Tool::Fib | Tool::Measure => {
@@ -709,10 +1030,14 @@ impl AppState {
     }
 
     fn volume_chart(&self, ui: &mut egui::Ui) {
+        let start = self.view_start();
+        let reset = self.reset_view;
+        let n_bars = self.bars.len();
         let up: Vec<Bar> = self
             .bars
             .iter()
             .enumerate()
+            .filter(|(i, _)| *i >= start)
             .filter(|(_, b)| b.close >= b.open)
             .map(|(i, b)| Bar::new(i as f64, b.volume).width(0.8).fill(GREEN))
             .collect();
@@ -720,6 +1045,7 @@ impl AppState {
             .bars
             .iter()
             .enumerate()
+            .filter(|(i, _)| *i >= start)
             .filter(|(_, b)| b.close < b.open)
             .map(|(i, b)| Bar::new(i as f64, b.volume).width(0.8).fill(RED))
             .collect();
@@ -728,6 +1054,7 @@ impl AppState {
         }
         ui.label("Volume");
         Plot::new("volume_plot").height(80.0).show(ui, |plot_ui| {
+            fix_x_bounds(plot_ui, start, n_bars, reset);
             plot_ui.bar_chart(BarChart::new(up).name("Volume up"));
             plot_ui.bar_chart(BarChart::new(down).name("Volume down"));
         });
@@ -746,8 +1073,16 @@ impl AppState {
         if rsi_points.is_empty() {
             return;
         }
+        let start = self.view_start();
+        let reset = self.reset_view;
+        let n_bars = self.prices.len();
+        let rsi_points: Vec<[f64; 2]> = rsi_points
+            .into_iter()
+            .filter(|p| p[0] >= start as f64)
+            .collect();
         ui.label("RSI(14)");
         Plot::new("rsi_plot").height(120.0).show(ui, |plot_ui| {
+            fix_x_bounds(plot_ui, start, n_bars, reset);
             plot_ui.line(
                 Line::new(PlotPoints::from(rsi_points))
                     .name("RSI")
@@ -766,15 +1101,19 @@ impl AppState {
         if k.is_empty() {
             return;
         }
+        let start = self.view_start();
+        let reset = self.reset_view;
+        let n_bars = self.prices.len();
         ui.label("Stochastic (14, 3)");
         Plot::new("stoch_plot").height(120.0).show(ui, |plot_ui| {
+            fix_x_bounds(plot_ui, start, n_bars, reset);
             plot_ui.line(
-                Line::new(series_points(&k))
+                Line::new(series_points_from(&k, start))
                     .name("%K")
                     .color(egui::Color32::from_rgb(70, 140, 240)),
             );
             plot_ui.line(
-                Line::new(series_points(&d))
+                Line::new(series_points_from(&d, start))
                     .name("%D")
                     .color(egui::Color32::from_rgb(240, 170, 40)),
             );
@@ -791,15 +1130,19 @@ impl AppState {
         if cci.is_empty() {
             return;
         }
+        let start = self.view_start();
+        let reset = self.reset_view;
+        let n_bars = self.prices.len();
         ui.label("CCI (20) / Williams %R (14) — separate scales");
         Plot::new("cci_plot").height(120.0).show(ui, |plot_ui| {
+            fix_x_bounds(plot_ui, start, n_bars, reset);
             plot_ui.line(
-                Line::new(series_points(&cci))
+                Line::new(series_points_from(&cci, start))
                     .name("CCI")
                     .color(egui::Color32::from_rgb(240, 200, 90)),
             );
             plot_ui.line(
-                Line::new(series_points(&wr))
+                Line::new(series_points_from(&wr, start))
                     .name("Williams %R")
                     .color(egui::Color32::from_rgb(120, 200, 230)),
             );
@@ -814,27 +1157,31 @@ impl AppState {
         if macd.is_empty() {
             return;
         }
+        let start = self.view_start();
+        let reset = self.reset_view;
+        let n_bars = self.prices.len();
         ui.label("MACD (12, 26, 9)");
         Plot::new("macd_plot").height(130.0).show(ui, |plot_ui| {
+            fix_x_bounds(plot_ui, start, n_bars, reset);
             let pos: Vec<Bar> = hist
                 .iter()
-                .filter(|&&(_, v)| v >= 0.0)
+                .filter(|&&(i, v)| i >= start && v >= 0.0)
                 .map(|&(i, v)| Bar::new(i as f64, v).width(0.8).fill(GREEN))
                 .collect();
             let neg: Vec<Bar> = hist
                 .iter()
-                .filter(|&&(_, v)| v < 0.0)
+                .filter(|&&(i, v)| i >= start && v < 0.0)
                 .map(|&(i, v)| Bar::new(i as f64, v).width(0.8).fill(RED))
                 .collect();
             plot_ui.bar_chart(BarChart::new(pos).name("Histogram +"));
             plot_ui.bar_chart(BarChart::new(neg).name("Histogram -"));
             plot_ui.line(
-                Line::new(series_points(&macd))
+                Line::new(series_points_from(&macd, start))
                     .name("MACD")
                     .color(egui::Color32::from_rgb(70, 140, 240)),
             );
             plot_ui.line(
-                Line::new(series_points(&signal))
+                Line::new(series_points_from(&signal, start))
                     .name("Signal")
                     .color(egui::Color32::from_rgb(240, 170, 40)),
             );
@@ -848,10 +1195,14 @@ impl AppState {
         if obv.is_empty() {
             return;
         }
+        let start = self.view_start();
+        let reset = self.reset_view;
+        let n_bars = self.prices.len();
         ui.label("OBV");
         Plot::new("obv_plot").height(110.0).show(ui, |plot_ui| {
+            fix_x_bounds(plot_ui, start, n_bars, reset);
             plot_ui.line(
-                Line::new(series_points(&obv))
+                Line::new(series_points_from(&obv, start))
                     .name("OBV")
                     .color(egui::Color32::from_rgb(150, 220, 160)),
             );
@@ -865,10 +1216,14 @@ impl AppState {
         if atr.is_empty() {
             return;
         }
+        let start = self.view_start();
+        let reset = self.reset_view;
+        let n_bars = self.prices.len();
         ui.label("ATR (14)");
         Plot::new("atr_plot").height(110.0).show(ui, |plot_ui| {
+            fix_x_bounds(plot_ui, start, n_bars, reset);
             plot_ui.line(
-                Line::new(series_points(&atr))
+                Line::new(series_points_from(&atr, start))
                     .name("ATR")
                     .color(egui::Color32::from_rgb(230, 160, 110)),
             );
@@ -951,6 +1306,8 @@ impl AppState {
     }
 
     fn load_symbol(&mut self, symbol: String) {
+        self.range = None;
+        self.reset_view = true;
         self.status = format!("Loading {}...", symbol);
         self.current_symbol = symbol.clone();
         self.drawings.clear();
@@ -1008,8 +1365,8 @@ impl AppState {
 pub fn run_gui() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1320.0, 820.0])
-            .with_title("TSE Telegram Mapper — Local Charts"),
+            .with_inner_size([1400.0, 860.0])
+            .with_title("TSE Telegram Mapper — TradingView-style Charts"),
         ..Default::default()
     };
     eframe::run_native(
@@ -1017,6 +1374,7 @@ pub fn run_gui() -> eframe::Result<()> {
         options,
         Box::new(|cc| {
             install_fonts(&cc.egui_ctx);
+            install_tv_theme(&cc.egui_ctx);
             Ok(Box::new(AppState::default()))
         }),
     )
