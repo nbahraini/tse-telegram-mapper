@@ -119,6 +119,7 @@ pub struct AppState {
     right_panel: RightPanel,
     range: Option<usize>,
     reset_view: bool,
+    axis_drag: Option<(&'static str, ChartZone)>,
     // Backtester
     show_backtest: bool,
     bt_strategy: Strategy,
@@ -160,6 +161,7 @@ impl Default for AppState {
             right_panel: RightPanel::None,
             range: None,
             reset_view: false,
+            axis_drag: None,
             show_backtest: false,
             bt_strategy: Strategy::SmaCross,
             bt_result: None,
@@ -203,6 +205,228 @@ fn fmt_num(v: f64) -> String {
     } else {
         body
     }
+}
+
+/// Which part of a chart the pointer is over. TradingView treats the price
+/// scale (right strip) and the date/time scale (bottom strip) as scaling
+/// controls in their own right, separate from the chart area.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ChartZone {
+    Chart,
+    PriceAxis,
+    DateAxis,
+}
+
+fn chart_zone(
+    pointer: egui::Pos2,
+    plot_rect: egui::Rect,
+    complete_rect: egui::Rect,
+) -> Option<ChartZone> {
+    if !complete_rect.contains(pointer) {
+        return None;
+    }
+    if pointer.x > plot_rect.right() {
+        // Right strip, including the bottom-right corner: price scale.
+        Some(ChartZone::PriceAxis)
+    } else if pointer.y > plot_rect.bottom() {
+        // Bottom strip: date/time scale.
+        Some(ChartZone::DateAxis)
+    } else if plot_rect.contains(pointer) {
+        Some(ChartZone::Chart)
+    } else {
+        None
+    }
+}
+
+/// Mouse-wheel zoom factor. egui reports a positive scroll delta when the
+/// wheel rolls up (content moves down), so wheel-up zooms in (factor > 1)
+/// and wheel-down zooms out, matching TradingView.
+fn wheel_factor(scroll_y: f32) -> f64 {
+    (scroll_y as f64 / 320.0).exp().clamp(0.5, 2.0)
+}
+
+/// Scale one axis of `bounds` by `factor` (>1 zooms in, <1 zooms out),
+/// keeping `anchor` fixed on that axis and clamping the visible span.
+/// Price-axis scaling changes only Y; chart/date-axis scaling changes only X.
+fn scale_bounds(
+    bounds: PlotBounds,
+    zone: ChartZone,
+    factor: f64,
+    anchor: PlotPoint,
+    x_span_limits: (f64, f64),
+    y_span_limits: (f64, f64),
+) -> PlotBounds {
+    let min = bounds.min();
+    let max = bounds.max();
+    if !factor.is_finite() || factor <= 0.0 {
+        return bounds;
+    }
+    match zone {
+        ChartZone::PriceAxis => {
+            let old_span = max[1] - min[1];
+            if old_span <= 0.0 || !old_span.is_finite() {
+                return bounds;
+            }
+            let span = (old_span / factor).clamp(y_span_limits.0, y_span_limits.1);
+            let ratio = ((anchor.y - min[1]) / old_span).clamp(0.0, 1.0);
+            let new_min_y = anchor.y - ratio * span;
+            PlotBounds::from_min_max([min[0], new_min_y], [max[0], new_min_y + span])
+        }
+        ChartZone::Chart | ChartZone::DateAxis => {
+            let old_span = max[0] - min[0];
+            if old_span <= 0.0 || !old_span.is_finite() {
+                return bounds;
+            }
+            let span = (old_span / factor).clamp(x_span_limits.0, x_span_limits.1);
+            let ratio = ((anchor.x - min[0]) / old_span).clamp(0.0, 1.0);
+            let new_min_x = anchor.x - ratio * span;
+            PlotBounds::from_min_max([new_min_x, min[1]], [new_min_x + span, max[1]])
+        }
+    }
+}
+
+/// TradingView-style axis scaling for one plot:
+/// - wheel over the price axis scales the price (Y) axis only;
+/// - wheel over the date axis or the chart scales the time (X) axis only;
+/// - dragging the price/date axis scales that axis;
+/// - double-clicking an axis resets that axis (double-click chart resets both).
+/// Scroll over the chart/axes is consumed so the outer page does not scroll.
+#[allow(clippy::too_many_arguments)]
+fn handle_chart_scaling(
+    plot_ui: &mut egui_plot::PlotUi,
+    complete_rect: egui::Rect,
+    plot_name: &'static str,
+    axis_drag: &mut Option<(&'static str, ChartZone)>,
+    reset_x: (f64, f64),
+    reset_y: Option<(f64, f64)>,
+    x_span_limits: (f64, f64),
+    y_span_limits: (f64, f64),
+    skip: bool,
+) {
+    if skip {
+        return;
+    }
+    let plot_rect = plot_ui.response().rect;
+    let input = plot_ui.ctx().input(|i| {
+        (
+            i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()),
+            i.smooth_scroll_delta,
+            i.zoom_delta(),
+            i.pointer.primary_pressed(),
+            i.pointer.primary_down(),
+            i.pointer.primary_released(),
+            i.pointer.delta(),
+            i.pointer.button_double_clicked(egui::PointerButton::Primary),
+        )
+    });
+    let (pointer, scroll, zoom, pressed, down, released, pointer_delta, double_clicked) = input;
+    let Some(pointer) = pointer else {
+        return;
+    };
+    if released {
+        if let Some((name, _)) = *axis_drag {
+            if name == plot_name {
+                *axis_drag = None;
+            }
+        }
+    }
+    let Some(zone) = chart_zone(pointer, plot_rect, complete_rect) else {
+        return;
+    };
+    match zone {
+        ChartZone::PriceAxis => plot_ui
+            .ctx()
+            .set_cursor_icon(egui::CursorIcon::ResizeVertical),
+        ChartZone::DateAxis => plot_ui
+            .ctx()
+            .set_cursor_icon(egui::CursorIcon::ResizeHorizontal),
+        ChartZone::Chart => {}
+    }
+
+    let bounds = plot_ui.plot_bounds();
+    let min = bounds.min();
+    let max = bounds.max();
+    let anchor = plot_ui.plot_from_screen(pointer);
+    let center = PlotPoint::new((min[0] + max[0]) / 2.0, (min[1] + max[1]) / 2.0);
+
+    if double_clicked {
+        let new_bounds = match zone {
+            ChartZone::PriceAxis => match reset_y {
+                Some((lo, hi)) => PlotBounds::from_min_max([min[0], lo], [max[0], hi]),
+                None => {
+                    plot_ui.set_auto_bounds(egui::Vec2b { x: false, y: true });
+                    bounds
+                }
+            },
+            ChartZone::DateAxis => {
+                PlotBounds::from_min_max([reset_x.0, min[1]], [reset_x.1, max[1]])
+            }
+            ChartZone::Chart => match reset_y {
+                Some((lo, hi)) => {
+                    PlotBounds::from_min_max([reset_x.0, lo], [reset_x.1, hi])
+                }
+                None => {
+                    plot_ui.set_auto_bounds(egui::Vec2b { x: false, y: true });
+                    PlotBounds::from_min_max([reset_x.0, min[1]], [reset_x.1, max[1]])
+                }
+            },
+        };
+        if new_bounds.min() != min || new_bounds.max() != max {
+            plot_ui.set_plot_bounds(new_bounds);
+        }
+        plot_ui
+            .ctx()
+            .input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
+        return;
+    }
+
+    // Axis drag scaling (TradingView: drag the scale itself).
+    if pressed && zone != ChartZone::Chart {
+        *axis_drag = Some((plot_name, zone));
+    }
+    let dragging_axis = down
+        && *axis_drag == Some((plot_name, zone))
+        && zone != ChartZone::Chart;
+    if dragging_axis && pointer_delta != egui::Vec2::ZERO {
+        let factor = match zone {
+            ChartZone::PriceAxis => (-pointer_delta.y as f64 / 180.0).exp(),
+            ChartZone::DateAxis => (pointer_delta.x as f64 / 180.0).exp(),
+            ChartZone::Chart => 1.0,
+        };
+        if factor != 1.0 {
+            plot_ui.set_plot_bounds(scale_bounds(
+                bounds,
+                zone,
+                factor,
+                center,
+                x_span_limits,
+                y_span_limits,
+            ));
+        }
+        return;
+    }
+
+    // Wheel / ctrl-wheel / pinch scaling.
+    let effective_scroll = if scroll.y != 0.0 { scroll.y } else { -scroll.x };
+    let factor = if zoom != 1.0 {
+        (zoom as f64).clamp(0.5, 2.0)
+    } else if effective_scroll != 0.0 {
+        wheel_factor(effective_scroll)
+    } else {
+        return;
+    };
+    plot_ui.set_plot_bounds(scale_bounds(
+        bounds,
+        zone,
+        factor,
+        anchor,
+        x_span_limits,
+        y_span_limits,
+    ));
+    // Consume the scroll so the surrounding ScrollArea does not also move.
+    plot_ui
+        .ctx()
+        .input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
 }
 
 const TV_BLACK: egui::Color32 = egui::Color32::from_rgb(13, 14, 19);
@@ -554,7 +778,7 @@ impl eframe::App for AppState {
                         ui.checkbox(&mut self.show_obv, "OBV");
                         ui.checkbox(&mut self.show_atr, "ATR (14)");
                         ui.separator();
-                        ui.label("Drag the chart to pan, scroll to zoom.");
+                        ui.label("Wheel on chart/date axis scales time; wheel on price axis scales price. Drag an axis to scale it; double-click an axis to reset it.");
                         ui.label("Pick a tool on the left rail, then click the chart to draw.");
                     }
                     RightPanel::None => {}
@@ -716,6 +940,9 @@ fn fix_x_bounds(plot_ui: &mut egui_plot::PlotUi, start: usize, end: usize, reset
         [start as f64 - 1.0, b.min()[1]],
         [end as f64 + 0.5, b.max()[1]],
     ));
+    // set_plot_bounds disables auto-bounds for both axes; the pane's own
+    // Y scale (volume, RSI, ...) must keep auto-scaling.
+    plot_ui.set_auto_bounds(egui::Vec2b { x: false, y: true });
 }
 
 fn draw_candles(
@@ -803,8 +1030,46 @@ impl AppState {
         };
         let min_price = prices.iter().cloned().fold(f64::MAX, f64::min);
 
+        // TradingView-style axis scaling needs the complete widget rect
+        // (plot area + price strip on the right + date strip at the bottom).
+        let complete_rect = egui::Rect::from_min_size(
+            ui.available_rect_before_wrap().min,
+            egui::vec2(ui.available_width(), 340.0),
+        );
+        let axis_drag = &mut self.axis_drag;
+        let reset_x = (start as f64 - 1.0, bars.len() as f64);
+        let reset_y = if bars.is_empty() {
+            None
+        } else {
+            let lo = bars[start..].iter().map(|b| b.low).fold(f64::MAX, f64::min);
+            let hi = bars[start..].iter().map(|b| b.high).fold(f64::MIN, f64::max);
+            let pad = (hi - lo) * 0.06 + 1.0;
+            Some((lo - pad, hi + pad))
+        };
+        let data_range = if bars.is_empty() {
+            0.0
+        } else {
+            let lo = bars.iter().map(|b| b.low).fold(f64::MAX, f64::min);
+            let hi = bars.iter().map(|b| b.high).fold(f64::MIN, f64::max);
+            (hi - lo).abs()
+        };
+        let x_span_limits = (
+            (bars.len() as f64).min(5.0).max(1.0),
+            bars.len() as f64 * 2.0 + 20.0,
+        );
+        let y_span_limits = (
+            (data_range * 0.005).max(0.01),
+            (data_range * 50.0).max(1_000.0),
+        );
+
         Plot::new("price_plot")
             .height(340.0)
+            .allow_scroll(false)
+            .allow_zoom(false)
+            .allow_double_click_reset(false)
+            .y_axis_position(egui_plot::HPlacement::Right)
+            .link_axis("tse-time-axis", true, false)
+            .link_cursor("tse-time-cursor", true, false)
             .x_axis_formatter(move |mark, _| {
                 let i = mark.value.round() as i64;
                 if i >= 0 && (i as usize) < dates.len() {
@@ -815,16 +1080,24 @@ impl AppState {
             })
             .y_axis_formatter(|mark, _| fmt_num(mark.value))
             .show(ui, |plot_ui| {
+                handle_chart_scaling(
+                    plot_ui,
+                    complete_rect,
+                    "price_plot",
+                    axis_drag,
+                    reset_x,
+                    reset_y,
+                    x_span_limits,
+                    y_span_limits,
+                    reset,
+                );
                 if reset && !bars.is_empty() {
-                    let lo = bars[start..].iter().map(|b| b.low)
-                        .fold(f64::MAX, f64::min);
-                    let hi = bars[start..].iter().map(|b| b.high)
-                        .fold(f64::MIN, f64::max);
-                    let pad = (hi - lo) * 0.06 + 1.0;
-                    plot_ui.set_plot_bounds(PlotBounds::from_min_max(
-                        [start as f64 - 1.0, lo - pad],
-                        [(bars.len() - 1) as f64 + 1.0, hi + pad],
-                    ));
+                    if let Some((lo, hi)) = reset_y {
+                        plot_ui.set_plot_bounds(PlotBounds::from_min_max(
+                            [reset_x.0, lo],
+                            [reset_x.1, hi],
+                        ));
+                    }
                 }
                 match chart_type {
                     ChartType::Line | ChartType::Area => {
@@ -1029,7 +1302,7 @@ impl AppState {
         }
     }
 
-    fn volume_chart(&self, ui: &mut egui::Ui) {
+    fn volume_chart(&mut self, ui: &mut egui::Ui) {
         let start = self.view_start();
         let reset = self.reset_view;
         let n_bars = self.bars.len();
@@ -1053,14 +1326,43 @@ impl AppState {
             return;
         }
         ui.label("Volume");
-        Plot::new("volume_plot").height(80.0).show(ui, |plot_ui| {
+        let complete_rect = egui::Rect::from_min_size(
+            ui.available_rect_before_wrap().min,
+            egui::vec2(ui.available_width(), 80.0),
+        );
+        let axis_drag = &mut self.axis_drag;
+        let reset_x = (start as f64 - 1.0, n_bars as f64 + 0.5);
+        let x_span_limits = (
+            (n_bars as f64).min(5.0).max(1.0),
+            n_bars as f64 * 2.0 + 20.0,
+        );
+        Plot::new("volume_plot")
+            .height(80.0)
+            .allow_scroll(false)
+            .allow_zoom(false)
+            .allow_double_click_reset(false)
+            .y_axis_position(egui_plot::HPlacement::Right)
+            .link_axis("tse-time-axis", true, false)
+            .link_cursor("tse-time-cursor", true, false)
+            .show(ui, |plot_ui| {
+            handle_chart_scaling(
+                plot_ui,
+                complete_rect,
+                "volume_plot",
+                axis_drag,
+                reset_x,
+                None,
+                x_span_limits,
+                (1e-9, f64::MAX / 4.0),
+                reset,
+            );
             fix_x_bounds(plot_ui, start, n_bars, reset);
             plot_ui.bar_chart(BarChart::new(up).name("Volume up"));
             plot_ui.bar_chart(BarChart::new(down).name("Volume down"));
         });
     }
 
-    fn rsi_chart(&self, ui: &mut egui::Ui) {
+    fn rsi_chart(&mut self, ui: &mut egui::Ui) {
         if self.prices.len() <= 14 {
             return;
         }
@@ -1081,7 +1383,36 @@ impl AppState {
             .filter(|p| p[0] >= start as f64)
             .collect();
         ui.label("RSI(14)");
-        Plot::new("rsi_plot").height(120.0).show(ui, |plot_ui| {
+        let complete_rect = egui::Rect::from_min_size(
+            ui.available_rect_before_wrap().min,
+            egui::vec2(ui.available_width(), 120.0),
+        );
+        let axis_drag = &mut self.axis_drag;
+        let reset_x = (start as f64 - 1.0, n_bars as f64 + 0.5);
+        let x_span_limits = (
+            (n_bars as f64).min(5.0).max(1.0),
+            n_bars as f64 * 2.0 + 20.0,
+        );
+        Plot::new("rsi_plot")
+            .height(120.0)
+            .allow_scroll(false)
+            .allow_zoom(false)
+            .allow_double_click_reset(false)
+            .y_axis_position(egui_plot::HPlacement::Right)
+            .link_axis("tse-time-axis", true, false)
+            .link_cursor("tse-time-cursor", true, false)
+            .show(ui, |plot_ui| {
+            handle_chart_scaling(
+                plot_ui,
+                complete_rect,
+                "rsi_plot",
+                axis_drag,
+                reset_x,
+                None,
+                x_span_limits,
+                (1e-9, f64::MAX / 4.0),
+                reset,
+            );
             fix_x_bounds(plot_ui, start, n_bars, reset);
             plot_ui.line(
                 Line::new(PlotPoints::from(rsi_points))
@@ -1094,7 +1425,7 @@ impl AppState {
         });
     }
 
-    fn stoch_chart(&self, ui: &mut egui::Ui) {
+    fn stoch_chart(&mut self, ui: &mut egui::Ui) {
         let highs = self.highs();
         let lows = self.lows();
         let (k, d) = stochastic_series(&highs, &lows, &self.prices, 14, 3);
@@ -1105,7 +1436,36 @@ impl AppState {
         let reset = self.reset_view;
         let n_bars = self.prices.len();
         ui.label("Stochastic (14, 3)");
-        Plot::new("stoch_plot").height(120.0).show(ui, |plot_ui| {
+        let complete_rect = egui::Rect::from_min_size(
+            ui.available_rect_before_wrap().min,
+            egui::vec2(ui.available_width(), 120.0),
+        );
+        let axis_drag = &mut self.axis_drag;
+        let reset_x = (start as f64 - 1.0, n_bars as f64 + 0.5);
+        let x_span_limits = (
+            (n_bars as f64).min(5.0).max(1.0),
+            n_bars as f64 * 2.0 + 20.0,
+        );
+        Plot::new("stoch_plot")
+            .height(120.0)
+            .allow_scroll(false)
+            .allow_zoom(false)
+            .allow_double_click_reset(false)
+            .y_axis_position(egui_plot::HPlacement::Right)
+            .link_axis("tse-time-axis", true, false)
+            .link_cursor("tse-time-cursor", true, false)
+            .show(ui, |plot_ui| {
+            handle_chart_scaling(
+                plot_ui,
+                complete_rect,
+                "stoch_plot",
+                axis_drag,
+                reset_x,
+                None,
+                x_span_limits,
+                (1e-9, f64::MAX / 4.0),
+                reset,
+            );
             fix_x_bounds(plot_ui, start, n_bars, reset);
             plot_ui.line(
                 Line::new(series_points_from(&k, start))
@@ -1122,7 +1482,7 @@ impl AppState {
         });
     }
 
-    fn cci_chart(&self, ui: &mut egui::Ui) {
+    fn cci_chart(&mut self, ui: &mut egui::Ui) {
         let highs = self.highs();
         let lows = self.lows();
         let cci = cci_series(&highs, &lows, &self.prices, 20);
@@ -1134,7 +1494,36 @@ impl AppState {
         let reset = self.reset_view;
         let n_bars = self.prices.len();
         ui.label("CCI (20) / Williams %R (14) — separate scales");
-        Plot::new("cci_plot").height(120.0).show(ui, |plot_ui| {
+        let complete_rect = egui::Rect::from_min_size(
+            ui.available_rect_before_wrap().min,
+            egui::vec2(ui.available_width(), 120.0),
+        );
+        let axis_drag = &mut self.axis_drag;
+        let reset_x = (start as f64 - 1.0, n_bars as f64 + 0.5);
+        let x_span_limits = (
+            (n_bars as f64).min(5.0).max(1.0),
+            n_bars as f64 * 2.0 + 20.0,
+        );
+        Plot::new("cci_plot")
+            .height(120.0)
+            .allow_scroll(false)
+            .allow_zoom(false)
+            .allow_double_click_reset(false)
+            .y_axis_position(egui_plot::HPlacement::Right)
+            .link_axis("tse-time-axis", true, false)
+            .link_cursor("tse-time-cursor", true, false)
+            .show(ui, |plot_ui| {
+            handle_chart_scaling(
+                plot_ui,
+                complete_rect,
+                "cci_plot",
+                axis_drag,
+                reset_x,
+                None,
+                x_span_limits,
+                (1e-9, f64::MAX / 4.0),
+                reset,
+            );
             fix_x_bounds(plot_ui, start, n_bars, reset);
             plot_ui.line(
                 Line::new(series_points_from(&cci, start))
@@ -1152,7 +1541,7 @@ impl AppState {
         });
     }
 
-    fn macd_chart(&self, ui: &mut egui::Ui) {
+    fn macd_chart(&mut self, ui: &mut egui::Ui) {
         let (macd, signal, hist) = macd_series(&self.prices, 12, 26, 9);
         if macd.is_empty() {
             return;
@@ -1161,7 +1550,36 @@ impl AppState {
         let reset = self.reset_view;
         let n_bars = self.prices.len();
         ui.label("MACD (12, 26, 9)");
-        Plot::new("macd_plot").height(130.0).show(ui, |plot_ui| {
+        let complete_rect = egui::Rect::from_min_size(
+            ui.available_rect_before_wrap().min,
+            egui::vec2(ui.available_width(), 130.0),
+        );
+        let axis_drag = &mut self.axis_drag;
+        let reset_x = (start as f64 - 1.0, n_bars as f64 + 0.5);
+        let x_span_limits = (
+            (n_bars as f64).min(5.0).max(1.0),
+            n_bars as f64 * 2.0 + 20.0,
+        );
+        Plot::new("macd_plot")
+            .height(130.0)
+            .allow_scroll(false)
+            .allow_zoom(false)
+            .allow_double_click_reset(false)
+            .y_axis_position(egui_plot::HPlacement::Right)
+            .link_axis("tse-time-axis", true, false)
+            .link_cursor("tse-time-cursor", true, false)
+            .show(ui, |plot_ui| {
+            handle_chart_scaling(
+                plot_ui,
+                complete_rect,
+                "macd_plot",
+                axis_drag,
+                reset_x,
+                None,
+                x_span_limits,
+                (1e-9, f64::MAX / 4.0),
+                reset,
+            );
             fix_x_bounds(plot_ui, start, n_bars, reset);
             let pos: Vec<Bar> = hist
                 .iter()
@@ -1189,7 +1607,7 @@ impl AppState {
         });
     }
 
-    fn obv_chart(&self, ui: &mut egui::Ui) {
+    fn obv_chart(&mut self, ui: &mut egui::Ui) {
         let volumes = self.volumes();
         let obv = obv_series(&self.prices, &volumes);
         if obv.is_empty() {
@@ -1199,7 +1617,36 @@ impl AppState {
         let reset = self.reset_view;
         let n_bars = self.prices.len();
         ui.label("OBV");
-        Plot::new("obv_plot").height(110.0).show(ui, |plot_ui| {
+        let complete_rect = egui::Rect::from_min_size(
+            ui.available_rect_before_wrap().min,
+            egui::vec2(ui.available_width(), 110.0),
+        );
+        let axis_drag = &mut self.axis_drag;
+        let reset_x = (start as f64 - 1.0, n_bars as f64 + 0.5);
+        let x_span_limits = (
+            (n_bars as f64).min(5.0).max(1.0),
+            n_bars as f64 * 2.0 + 20.0,
+        );
+        Plot::new("obv_plot")
+            .height(110.0)
+            .allow_scroll(false)
+            .allow_zoom(false)
+            .allow_double_click_reset(false)
+            .y_axis_position(egui_plot::HPlacement::Right)
+            .link_axis("tse-time-axis", true, false)
+            .link_cursor("tse-time-cursor", true, false)
+            .show(ui, |plot_ui| {
+            handle_chart_scaling(
+                plot_ui,
+                complete_rect,
+                "obv_plot",
+                axis_drag,
+                reset_x,
+                None,
+                x_span_limits,
+                (1e-9, f64::MAX / 4.0),
+                reset,
+            );
             fix_x_bounds(plot_ui, start, n_bars, reset);
             plot_ui.line(
                 Line::new(series_points_from(&obv, start))
@@ -1209,7 +1656,7 @@ impl AppState {
         });
     }
 
-    fn atr_chart(&self, ui: &mut egui::Ui) {
+    fn atr_chart(&mut self, ui: &mut egui::Ui) {
         let highs = self.highs();
         let lows = self.lows();
         let atr = atr_series(&highs, &lows, &self.prices, 14);
@@ -1220,7 +1667,36 @@ impl AppState {
         let reset = self.reset_view;
         let n_bars = self.prices.len();
         ui.label("ATR (14)");
-        Plot::new("atr_plot").height(110.0).show(ui, |plot_ui| {
+        let complete_rect = egui::Rect::from_min_size(
+            ui.available_rect_before_wrap().min,
+            egui::vec2(ui.available_width(), 110.0),
+        );
+        let axis_drag = &mut self.axis_drag;
+        let reset_x = (start as f64 - 1.0, n_bars as f64 + 0.5);
+        let x_span_limits = (
+            (n_bars as f64).min(5.0).max(1.0),
+            n_bars as f64 * 2.0 + 20.0,
+        );
+        Plot::new("atr_plot")
+            .height(110.0)
+            .allow_scroll(false)
+            .allow_zoom(false)
+            .allow_double_click_reset(false)
+            .y_axis_position(egui_plot::HPlacement::Right)
+            .link_axis("tse-time-axis", true, false)
+            .link_cursor("tse-time-cursor", true, false)
+            .show(ui, |plot_ui| {
+            handle_chart_scaling(
+                plot_ui,
+                complete_rect,
+                "atr_plot",
+                axis_drag,
+                reset_x,
+                None,
+                x_span_limits,
+                (1e-9, f64::MAX / 4.0),
+                reset,
+            );
             fix_x_bounds(plot_ui, start, n_bars, reset);
             plot_ui.line(
                 Line::new(series_points_from(&atr, start))
@@ -1378,4 +1854,73 @@ pub fn run_gui() -> eframe::Result<()> {
             Ok(Box::new(AppState::default()))
         }),
     )
+}
+
+#[cfg(test)]
+mod axis_scaling_tests {
+    use super::*;
+
+    #[test]
+    fn zones_split_price_date_and_chart() {
+        let plot = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(900.0, 300.0));
+        let complete =
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(980.0, 330.0));
+        assert_eq!(
+            chart_zone(egui::pos2(950.0, 150.0), plot, complete),
+            Some(ChartZone::PriceAxis)
+        );
+        assert_eq!(
+            chart_zone(egui::pos2(450.0, 315.0), plot, complete),
+            Some(ChartZone::DateAxis)
+        );
+        assert_eq!(
+            chart_zone(egui::pos2(450.0, 150.0), plot, complete),
+            Some(ChartZone::Chart)
+        );
+        assert_eq!(chart_zone(egui::pos2(1200.0, 150.0), plot, complete), None);
+    }
+
+    #[test]
+    fn wheel_up_zooms_in_wheel_down_zooms_out() {
+        assert!(wheel_factor(40.0) > 1.0);
+        assert!(wheel_factor(-40.0) < 1.0);
+        assert!((wheel_factor(0.0) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn price_scaling_changes_only_y_and_keeps_anchor() {
+        let bounds = PlotBounds::from_min_max([0.0, 100.0], [200.0, 300.0]);
+        let scaled = scale_bounds(
+            bounds,
+            ChartZone::PriceAxis,
+            2.0,
+            PlotPoint::new(50.0, 200.0),
+            (5.0, 420.0),
+            (1.0, 10_000.0),
+        );
+        assert_eq!(scaled.min()[0], 0.0);
+        assert_eq!(scaled.max()[0], 200.0);
+        assert!((scaled.max()[1] - scaled.min()[1] - 100.0).abs() < 1e-9);
+        // Anchor price 200 stays at the same relative position (middle).
+        assert!((scaled.min()[1] - 150.0).abs() < 1e-9);
+        assert!((scaled.max()[1] - 250.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn date_scaling_changes_only_x_and_clamps_span() {
+        let bounds = PlotBounds::from_min_max([0.0, 100.0], [200.0, 300.0]);
+        let scaled = scale_bounds(
+            bounds,
+            ChartZone::DateAxis,
+            100.0,
+            PlotPoint::new(200.0, 200.0),
+            (5.0, 420.0),
+            (1.0, 10_000.0),
+        );
+        assert_eq!(scaled.min()[1], 100.0);
+        assert_eq!(scaled.max()[1], 300.0);
+        // Span clamped to the 5-bar minimum, anchored at the right edge.
+        assert!((scaled.max()[0] - scaled.min()[0] - 5.0).abs() < 1e-9);
+        assert!((scaled.max()[0] - 200.0).abs() < 1e-9);
+    }
 }

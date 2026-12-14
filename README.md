@@ -41,6 +41,7 @@ cargo build --release
 - "Scan Channel" button — loads recent symbols suggested by @crypto0commander
 - Click any symbol in the sidebar to load its chart
 - Price line chart + RSI(14) chart with 30/70 levels
+- TradingView-style scaling: wheel over the chart or date axis scales time, wheel over the price axis scales price; drag an axis to scale it, double-click an axis to reset it. Indicator panes share the time axis.
 - Current price and RSI zone coloring
 
 ## Architecture
