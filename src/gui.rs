@@ -47,6 +47,11 @@ enum Tool {
     Rectangle,
     Fib,
     Measure,
+    Pitchfork,
+    Brush,
+    Text,
+    Icon,
+    Zoom,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -64,7 +69,7 @@ enum RightPanel {
     Indicators,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Drawn {
     HLine(f64),
     VLine(f64),
@@ -72,12 +77,20 @@ enum Drawn {
     Rect([f64; 2], [f64; 2]),
     Fib([f64; 2], [f64; 2]),
     Measure([f64; 2], [f64; 2]),
+    Pitchfork([[f64; 2]; 3]),
+    Brush(Vec<[f64; 2]>),
+    TextNote([f64; 2], String),
+    Icon([f64; 2]),
 }
 
 enum DrawAction {
     AddHLine(f64),
     AddVLine(f64),
     Click([f64; 2]),
+    AddBrush(Vec<[f64; 2]>),
+    PlaceText([f64; 2]),
+    PlaceIcon([f64; 2]),
+    ZoomTo([f64; 2], [f64; 2]),
 }
 
 const GREEN: egui::Color32 = egui::Color32::from_rgb(38, 166, 154);
@@ -116,6 +129,15 @@ pub struct AppState {
     tool: Tool,
     drawings: Vec<Drawn>,
     pending: Option<[f64; 2]>,
+    pending_points: Vec<[f64; 2]>,
+    brush_current: Vec<[f64; 2]>,
+    zoom_start: Option<[f64; 2]>,
+    zoom_bounds: Option<([f64; 2], [f64; 2])>,
+    magnet: bool,
+    lock_drawings: bool,
+    flyout: Option<(&'static str, f32)>,
+    text_popup: Option<[f64; 2]>,
+    text_input: String,
     right_panel: RightPanel,
     range: Option<usize>,
     reset_view: bool,
@@ -125,6 +147,7 @@ pub struct AppState {
     bt_strategy: Strategy,
     bt_result: Option<BacktestResult>,
 }
+
 
 impl Default for AppState {
     fn default() -> Self {
@@ -158,6 +181,15 @@ impl Default for AppState {
             tool: Tool::Cursor,
             drawings: Vec::new(),
             pending: None,
+            pending_points: Vec::new(),
+            brush_current: Vec::new(),
+            zoom_start: None,
+            zoom_bounds: None,
+            magnet: false,
+            lock_drawings: false,
+            flyout: None,
+            text_popup: None,
+            text_input: String::new(),
             right_panel: RightPanel::None,
             range: None,
             reset_view: false,
@@ -458,6 +490,235 @@ fn rail_button(ui: &mut egui::Ui, label: &str, selected: bool) -> bool {
     ui.add(btn).clicked()
 }
 
+/// TradingView-style line icons for the left drawing toolbar, drawn as
+/// vector strokes (the bundled fonts have no suitable glyphs).
+fn draw_tool_icon(painter: &egui::Painter, c: egui::Pos2, icon: &str, color: egui::Color32) {
+    let st = egui::Stroke::new(1.6, color);
+    let p = |x: f32, y: f32| egui::pos2(c.x + x, c.y + y);
+    let line = |a: (f32, f32), b: (f32, f32)| painter.line_segment([p(a.0, a.1), p(b.0, b.1)], st);
+    let circ = |x: f32, y: f32, r: f32| painter.circle_stroke(p(x, y), r, st);
+    let dot = |x: f32, y: f32| painter.circle_filled(p(x, y), 1.7, color);
+    match icon {
+        "crosshair" => {
+            line((-12.0, 0.0), (-4.0, 0.0));
+            line((4.0, 0.0), (12.0, 0.0));
+            line((0.0, -12.0), (0.0, -4.0));
+            line((0.0, 4.0), (0.0, 12.0));
+        }
+        "trend" => {
+            line((-9.0, 9.0), (9.0, -9.0));
+            circ(-10.0, 10.0, 2.6);
+            circ(10.0, -10.0, 2.6);
+        }
+        "hlines" => {
+            for (y, x) in [(-8.0, -9.0), (0.0, 9.0), (8.0, -9.0)] {
+                line((-11.0, y), (11.0, y));
+                circ(x, y, 2.4);
+            }
+        }
+        "pitchfork" => {
+            let pts = [(-9.0, -7.0), (9.0, -10.0), (-6.0, 9.0), (8.0, 7.0)];
+            line(pts[0], pts[1]);
+            line(pts[0], pts[2]);
+            line(pts[1], pts[3]);
+            line(pts[2], pts[3]);
+            line(pts[0], pts[3]);
+            for (x, y) in pts {
+                circ(x, y, 2.6);
+            }
+        }
+        "fib" => {
+            line((-11.0, -10.0), (11.0, -10.0));
+            line((-11.0, -3.0), (7.0, -3.0));
+            line((-11.0, 4.0), (11.0, 4.0));
+            line((-11.0, 11.0), (4.0, 11.0));
+            line((-11.0, -10.0), (-11.0, 11.0));
+        }
+        "brush" => {
+            let pts = [(-11.0, 10.0), (-4.0, 2.0), (2.0, -4.0), (9.0, -9.0)];
+            for w in pts.windows(2) {
+                line(w[0], w[1]);
+            }
+            line((9.0, -9.0), (12.0, -12.0));
+            line((6.0, -12.0), (12.0, -6.0));
+            dot(-11.0, 10.0);
+        }
+        "text" => {
+            line((-9.0, -10.0), (9.0, -10.0));
+            line((0.0, -10.0), (0.0, 11.0));
+        }
+        "smiley" => {
+            circ(0.0, 0.0, 11.0);
+            dot(-4.0, -3.0);
+            dot(4.0, -3.0);
+            let mut prev = (-5.0f32, 3.0f32);
+            for i in 1..=6 {
+                let t = i as f32 / 6.0;
+                let x = -5.0 + 10.0 * t;
+                let y = 3.0 + 3.5 * (std::f32::consts::PI * t).sin();
+                line(prev, (x, y));
+                prev = (x, y);
+            }
+        }
+        "measure_bars" => {
+            line((-11.0, -11.0), (-11.0, 11.0));
+            line((11.0, -11.0), (11.0, 11.0));
+            line((0.0, -7.0), (0.0, 7.0));
+            line((-7.0, 0.0), (7.0, 0.0));
+            line((-4.0, -4.0), (4.0, 4.0));
+            line((4.0, -4.0), (-4.0, 4.0));
+        }
+        "ruler" => {
+            let pts = [(-12.0, 6.0), (6.0, -12.0), (12.0, -6.0), (-6.0, 12.0), (-12.0, 6.0)];
+            for w in pts.windows(2) {
+                line(w[0], w[1]);
+            }
+            for t in [0.25f32, 0.5, 0.75] {
+                let x = -12.0 + 18.0 * t;
+                let y = 6.0 - 18.0 * t;
+                line((x, y), (x + 3.0, y + 3.0));
+            }
+        }
+        "zoom" => {
+            circ(-2.0, -2.0, 8.0);
+            line((4.0, 4.0), (11.0, 11.0));
+            line((-6.0, -2.0), (2.0, -2.0));
+            line((-2.0, -6.0), (-2.0, 2.0));
+        }
+        "magnet" => {
+            line((-8.0, -11.0), (-8.0, 3.0));
+            line((8.0, -11.0), (8.0, 3.0));
+            line((-11.0, -11.0), (-5.0, -11.0));
+            line((5.0, -11.0), (11.0, -11.0));
+            let mut prev = (-8.0f32, 3.0f32);
+            for i in 1..=8 {
+                let t = i as f32 / 8.0;
+                let ang = std::f32::consts::PI * t;
+                let x = -8.0 * ang.cos();
+                let y = 3.0 + 8.0 * ang.sin();
+                line(prev, (x, y));
+                prev = (x, y);
+            }
+        }
+        "lock_pencil" => {
+            line((-11.0, 11.0), (4.0, -4.0));
+            line((4.0, -4.0), (8.0, -8.0));
+            line((8.0, -8.0), (11.0, -5.0));
+            line((11.0, -5.0), (-4.0, 10.0));
+            painter.rect_stroke(
+                egui::Rect::from_min_max(p(2.0, 5.0), p(12.0, 13.0)),
+                1.5,
+                st,
+            );
+            let mut prev = (4.0f32, 5.0f32);
+            for i in 1..=6 {
+                let t = i as f32 / 6.0;
+                let ang = std::f32::consts::PI * t;
+                let x = 7.0 - 3.0 * ang.cos();
+                let y = 5.0 - 3.5 * ang.sin();
+                line(prev, (x, y));
+                prev = (x, y);
+            }
+        }
+        "undo" => {
+            let mut prev = (8.0f32, 8.0f32);
+            for i in 1..=8 {
+                let t = i as f32 / 8.0;
+                let ang = -0.4 + t * 3.6;
+                let x = 8.5 * ang.cos();
+                let y = 8.5 * ang.sin();
+                line(prev, (x, y));
+                prev = (x, y);
+            }
+            line(prev, (prev.0 + 1.0, prev.1 - 6.0));
+            line(prev, (prev.0 + 6.0, prev.1 + 1.0));
+        }
+        "trash" => {
+            line((-9.0, -7.0), (9.0, -7.0));
+            line((-4.0, -7.0), (-4.0, -11.0));
+            line((4.0, -7.0), (4.0, -11.0));
+            line((-4.0, -11.0), (4.0, -11.0));
+            line((-7.0, -7.0), (-6.0, 11.0));
+            line((7.0, -7.0), (6.0, 11.0));
+            line((-6.0, 11.0), (6.0, 11.0));
+            line((0.0, -3.0), (0.0, 7.0));
+        }
+        _ => {}
+    }
+}
+
+#[derive(PartialEq)]
+enum RailClick {
+    None,
+    Main,
+    Arrow,
+}
+
+/// One TradingView-style toolbar button: vector icon, dark-gray rounded
+/// square when selected, optional flyout chevron on the right edge.
+fn tool_button(
+    ui: &mut egui::Ui,
+    icon: &str,
+    tooltip: &str,
+    selected: bool,
+    has_flyout: bool,
+) -> RailClick {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(48.0, 42.0), egui::Sense::click());
+    let resp = resp.on_hover_text(tooltip);
+    let center = egui::pos2(rect.min.x + 22.0, rect.center().y);
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(
+            egui::Rect::from_center_size(center, egui::vec2(38.0, 38.0)),
+            8.0,
+            egui::Color32::from_rgb(58, 58, 58),
+        );
+    } else if resp.hovered() {
+        painter.rect_filled(
+            egui::Rect::from_center_size(center, egui::vec2(38.0, 38.0)),
+            8.0,
+            egui::Color32::from_rgb(42, 42, 42),
+        );
+    }
+    let color = if selected || resp.hovered() {
+        egui::Color32::WHITE
+    } else {
+        egui::Color32::from_rgb(190, 190, 190)
+    };
+    draw_tool_icon(painter, center, icon, color);
+    if has_flyout {
+        let a = egui::pos2(rect.max.x - 3.0, rect.center().y);
+        let st = egui::Stroke::new(1.4, egui::Color32::from_rgb(170, 170, 170));
+        painter.line_segment([egui::pos2(a.x - 3.0, a.y - 4.0), a], st);
+        painter.line_segment([a, egui::pos2(a.x - 3.0, a.y + 4.0)], st);
+    }
+    if resp.clicked() {
+        if has_flyout {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                if pos.x > rect.min.x + 40.0 {
+                    return RailClick::Arrow;
+                }
+            }
+        }
+        return RailClick::Main;
+    }
+    RailClick::None
+}
+
+/// Snap a chart point to the nearest bar's OHLC when the magnet is on.
+fn snap_point(bars: &[OhlcvBar], p: [f64; 2], magnet: bool) -> [f64; 2] {
+    if !magnet || bars.is_empty() {
+        return p;
+    }
+    let idx = (p[0].round() as i64).clamp(0, bars.len() as i64 - 1) as usize;
+    let b = &bars[idx];
+    let y = [b.open, b.high, b.low, b.close]
+        .into_iter()
+        .min_by(|a, b| (a - p[1]).abs().partial_cmp(&(b - p[1]).abs()).unwrap())
+        .unwrap_or(p[1]);
+    [idx as f64, y]
+}
+
 /// A text field for the symbol input that renders Persian correctly.
 /// egui's built-in TextEdit lays text out left-to-right with no shaping or
 /// bidi, so Persian typed into it appears as separate, reversed letters.
@@ -643,52 +904,156 @@ impl eframe::App for AppState {
                 });
             });
 
-        // ---------- left rail: drawing tools ----------
+        // ---------- left rail: TradingView drawing toolbar ----------
         egui::SidePanel::left("tool_rail")
-            .frame(egui::Frame::none().fill(TV_BLACK).inner_margin(6.0))
+            .frame(egui::Frame::none().fill(egui::Color32::BLACK).inner_margin(3.0))
             .resizable(false)
             .exact_width(54.0)
             .show(ctx, |ui| {
-                ui.vertical_centered(|ui| {
-                    if rail_button(ui, "\u{2316}", self.tool == Tool::Cursor) {
-                        self.tool = Tool::Cursor;
+                ui.spacing_mut().item_spacing.y = 2.0;
+                // (icon, tooltip, tool, flyout group)
+                let groups: [(&str, &str, Tool, Option<&'static str>); 11] = [
+                    ("crosshair", "Cursor / Crosshair", Tool::Crosshair, Some("cursor")),
+                    ("trend", "Trend line", Tool::TrendLine, Some("trend")),
+                    ("hlines", "Horizontal / Vertical line", Tool::HLine, Some("lines")),
+                    ("pitchfork", "Pitchfork / Rectangle", Tool::Pitchfork, Some("shapes")),
+                    ("fib", "Fibonacci retracement", Tool::Fib, None),
+                    ("brush", "Brush (freehand)", Tool::Brush, None),
+                    ("text", "Text", Tool::Text, None),
+                    ("smiley", "Icon marker", Tool::Icon, None),
+                    ("measure_bars", "Measure", Tool::Measure, None),
+                    ("ruler", "Ruler (measure)", Tool::Measure, None),
+                    ("zoom", "Zoom (drag a rectangle)", Tool::Zoom, None),
+                ];
+                for (i, (icon, tip, tool, group)) in groups.iter().enumerate() {
+                    if i == 8 {
+                        ui.separator();
                     }
-                    if rail_button(ui, "+", self.tool == Tool::Crosshair) {
-                        self.tool = Tool::Crosshair;
-                    }
-                    if rail_button(ui, "/", self.tool == Tool::TrendLine) {
-                        self.tool = Tool::TrendLine;
-                    }
-                    if rail_button(ui, "\u{2015}", self.tool == Tool::HLine) {
-                        self.tool = Tool::HLine;
-                    }
-                    if rail_button(ui, "|", self.tool == Tool::VLine) {
-                        self.tool = Tool::VLine;
-                    }
-                    if rail_button(ui, "Rect", self.tool == Tool::Rectangle) {
-                        self.tool = Tool::Rectangle;
-                    }
-                    if rail_button(ui, "Fib", self.tool == Tool::Fib) {
-                        self.tool = Tool::Fib;
-                    }
-                    if rail_button(ui, "\u{394}", self.tool == Tool::Measure) {
-                        self.tool = Tool::Measure;
-                    }
-                });
-                ui.with_layout(
-                    egui::Layout::bottom_up(egui::Align::Center),
-                    |ui| {
-                        if rail_button(ui, "\u{d7}", false) {
-                            self.drawings.clear();
+                    let selected = self.tool == *tool
+                        || (i == 0 && self.tool == Tool::Cursor)
+                        || (i == 2 && self.tool == Tool::VLine)
+                        || (i == 3 && self.tool == Tool::Rectangle);
+                    match tool_button(ui, icon, tip, selected, group.is_some()) {
+                        RailClick::Main => {
+                            self.tool = *tool;
                             self.pending = None;
+                            self.pending_points.clear();
+                            self.flyout = None;
                         }
-                        if rail_button(ui, "\u{21a9}", false) {
-                            self.drawings.pop();
-                            self.pending = None;
+                        RailClick::Arrow => {
+                            let y = ui.cursor().min.y - 44.0;
+                            self.flyout = if self.flyout.map(|f| f.0) == *group {
+                                None
+                            } else {
+                                group.map(|g| (g, y))
+                            };
                         }
-                    },
-                );
+                        RailClick::None => {}
+                    }
+                }
+                ui.separator();
+                if tool_button(ui, "magnet", "Magnet (snap to OHLC)", self.magnet, false)
+                    == RailClick::Main
+                {
+                    self.magnet = !self.magnet;
+                }
+                if tool_button(
+                    ui,
+                    "lock_pencil",
+                    "Lock drawings",
+                    self.lock_drawings,
+                    false,
+                ) == RailClick::Main
+                {
+                    self.lock_drawings = !self.lock_drawings;
+                }
+                ui.separator();
+                if tool_button(ui, "undo", "Undo last drawing", false, false) == RailClick::Main
+                    && !self.lock_drawings
+                {
+                    self.drawings.pop();
+                    self.pending = None;
+                    self.pending_points.clear();
+                }
+                if tool_button(ui, "trash", "Remove all drawings", false, false)
+                    == RailClick::Main
+                    && !self.lock_drawings
+                {
+                    self.drawings.clear();
+                    self.pending = None;
+                    self.pending_points.clear();
+                }
             });
+
+        // Flyout submenu for toolbar groups.
+        if let Some((group, y)) = self.flyout {
+            let items: &[(&str, Tool)] = match group {
+                "cursor" => &[("Cursor", Tool::Cursor), ("Crosshair", Tool::Crosshair)],
+                "trend" => &[
+                    ("Trend line", Tool::TrendLine),
+                    ("Horizontal line", Tool::HLine),
+                    ("Vertical line", Tool::VLine),
+                ],
+                "lines" => &[
+                    ("Horizontal line", Tool::HLine),
+                    ("Vertical line", Tool::VLine),
+                ],
+                "shapes" => &[
+                    ("Pitchfork", Tool::Pitchfork),
+                    ("Rectangle", Tool::Rectangle),
+                ],
+                _ => &[],
+            };
+            egui::Area::new(egui::Id::new("tool_flyout"))
+                .fixed_pos(egui::pos2(58.0, y))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    egui::Frame::none()
+                        .fill(egui::Color32::from_rgb(30, 30, 30))
+                        .rounding(6.0)
+                        .inner_margin(6.0)
+                        .show(ui, |ui| {
+                            ui.set_min_width(170.0);
+                            for (label, tool) in items {
+                                if ui
+                                    .selectable_label(self.tool == *tool, *label)
+                                    .clicked()
+                                {
+                                    self.tool = *tool;
+                                    self.pending = None;
+                                    self.pending_points.clear();
+                                    self.flyout = None;
+                                }
+                            }
+                        });
+                });
+        }
+
+        // Text annotation popup.
+        if let Some(at) = self.text_popup {
+            let mut open = true;
+            egui::Window::new("Text")
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.text_edit_singleline(&mut self.text_input);
+                    ui.horizontal(|ui| {
+                        if ui.button("Add").clicked() && !self.text_input.trim().is_empty() {
+                            self.drawings
+                                .push(Drawn::TextNote(at, self.text_input.trim().to_string()));
+                            self.text_input.clear();
+                            self.text_popup = None;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.text_popup = None;
+                        }
+                    });
+                });
+            if !open {
+                self.text_popup = None;
+            }
+        }
 
         // ---------- right rail: panel toggles ----------
         egui::SidePanel::right("right_rail")
@@ -1000,6 +1365,10 @@ impl AppState {
     fn price_chart(&mut self, ui: &mut egui::Ui) {
         let tool = self.tool;
         let pending = self.pending;
+        let pending_points = self.pending_points.clone();
+        let magnet = self.magnet;
+        let locked = self.lock_drawings;
+        let zoom_bounds = self.zoom_bounds.take();
         let mut action: Option<DrawAction> = None;
 
         let start = self.view_start();
@@ -1037,6 +1406,10 @@ impl AppState {
             egui::vec2(ui.available_width(), 340.0),
         );
         let axis_drag = &mut self.axis_drag;
+        let brush_current = &mut self.brush_current;
+        let mut icon_positions: Vec<egui::Pos2> = Vec::new();
+        let icon_positions_ref = &mut icon_positions;
+        let zoom_start = &mut self.zoom_start;
         let reset_x = (start as f64 - 1.0, bars.len() as f64);
         let reset_y = if bars.is_empty() {
             None
@@ -1066,6 +1439,10 @@ impl AppState {
             .height(340.0)
             .allow_scroll(false)
             .allow_zoom(false)
+            .allow_drag(matches!(tool, Tool::Cursor | Tool::Crosshair))
+            // Drawings/crosshair must never rescale the chart (TradingView
+            // behaviour); bounds come from reset/wheel/drag/zoom only.
+            .auto_bounds(egui::Vec2b { x: false, y: false })
             .allow_double_click_reset(false)
             .y_axis_position(egui_plot::HPlacement::Right)
             .link_axis("tse-time-axis", true, false)
@@ -1098,6 +1475,12 @@ impl AppState {
                             [reset_x.1, hi],
                         ));
                     }
+                }
+                if let Some((a, b)) = zoom_bounds {
+                    plot_ui.set_plot_bounds(PlotBounds::from_min_max(
+                        [a[0].min(b[0]), a[1].min(b[1])],
+                        [a[0].max(b[0]), a[1].max(b[1])],
+                    ));
                 }
                 match chart_type {
                     ChartType::Line | ChartType::Area => {
@@ -1183,16 +1566,16 @@ impl AppState {
 
                 // Saved drawings
                 for d in drawings {
-                    match *d {
+                    match d {
                         Drawn::HLine(y) => {
-                            plot_ui.hline(HLine::new(y).color(DRAW_COLOR).width(1.2));
+                            plot_ui.hline(HLine::new(*y).color(DRAW_COLOR).width(1.2));
                         }
                         Drawn::VLine(x) => {
-                            plot_ui.vline(egui_plot::VLine::new(x).color(DRAW_COLOR).width(1.2));
+                            plot_ui.vline(egui_plot::VLine::new(*x).color(DRAW_COLOR).width(1.2));
                         }
                         Drawn::Trend(a, b) => {
                             plot_ui.line(
-                                Line::new(PlotPoints::from(vec![a, b]))
+                                Line::new(PlotPoints::from(vec![*a, *b]))
                                     .color(DRAW_COLOR)
                                     .width(1.2),
                             );
@@ -1222,9 +1605,47 @@ impl AppState {
                                 ));
                             }
                         }
+                        Drawn::Pitchfork(pts) => {
+                            let [a, b, c] = *pts;
+                            let mid = [(b[0] + c[0]) / 2.0, (b[1] + c[1]) / 2.0];
+                            let dir = [mid[0] - a[0], mid[1] - a[1]];
+                            for from in [a, b, c] {
+                                let to = [from[0] + dir[0] * 2.0, from[1] + dir[1] * 2.0];
+                                plot_ui.line(
+                                    Line::new(PlotPoints::from(vec![from, to]))
+                                        .color(egui::Color32::from_rgb(170, 120, 230))
+                                        .width(1.2),
+                                );
+                            }
+                            plot_ui.line(
+                                Line::new(PlotPoints::from(vec![b, c]))
+                                    .color(egui::Color32::from_rgb(170, 120, 230)),
+                            );
+                        }
+                        Drawn::Brush(pts) => {
+                            if pts.len() > 1 {
+                                plot_ui.line(
+                                    Line::new(PlotPoints::from(pts.clone()))
+                                        .color(DRAW_COLOR)
+                                        .width(1.6),
+                                );
+                            }
+                        }
+                        Drawn::TextNote(at, text) => {
+                            plot_ui.text(Text::new(
+                                PlotPoint::new(at[0], at[1]),
+                                egui::RichText::new(text.clone())
+                                    .size(15.0)
+                                    .color(DRAW_COLOR),
+                            ));
+                        }
+                        Drawn::Icon(at) => {
+                            icon_positions_ref
+                                .push(plot_ui.screen_from_plot(PlotPoint::new(at[0], at[1])));
+                        }
                         Drawn::Measure(a, b) => {
                             plot_ui.line(
-                                Line::new(PlotPoints::from(vec![a, b]))
+                                Line::new(PlotPoints::from(vec![*a, *b]))
                                     .color(egui::Color32::from_rgb(250, 150, 60))
                                     .width(1.4),
                             );
@@ -1241,6 +1662,8 @@ impl AppState {
 
                 // Pointer-driven tools
                 if let Some(coord) = plot_ui.pointer_coordinate() {
+                    let raw = [coord.x, coord.y];
+                    let snapped = snap_point(bars, raw, magnet);
                     match tool {
                         Tool::Crosshair => {
                             plot_ui.vline(egui_plot::VLine::new(coord.x).color(egui::Color32::GRAY));
@@ -1260,44 +1683,164 @@ impl AppState {
                         Tool::TrendLine | Tool::Rectangle | Tool::Fib | Tool::Measure => {
                             if let Some(start) = pending {
                                 plot_ui.line(
-                                    Line::new(PlotPoints::from(vec![start, [coord.x, coord.y]]))
+                                    Line::new(PlotPoints::from(vec![start, snapped]))
                                         .color(DRAW_COLOR),
+                                );
+                            }
+                        }
+                        Tool::Pitchfork => {
+                            let mut pts = pending_points.clone();
+                            pts.push(snapped);
+                            if pts.len() > 1 {
+                                plot_ui.line(
+                                    Line::new(PlotPoints::from(pts))
+                                        .color(egui::Color32::from_rgb(170, 120, 230)),
+                                );
+                            }
+                        }
+                        Tool::Brush => {
+                            if brush_current.len() > 1 {
+                                plot_ui.line(
+                                    Line::new(PlotPoints::from(brush_current.clone()))
+                                        .color(DRAW_COLOR)
+                                        .width(1.6),
+                                );
+                            }
+                        }
+                        Tool::Zoom => {
+                            if let Some(start) = *zoom_start {
+                                let pts = vec![
+                                    start,
+                                    [raw[0], start[1]],
+                                    raw,
+                                    [start[0], raw[1]],
+                                    start,
+                                ];
+                                plot_ui.line(
+                                    Line::new(PlotPoints::from(pts))
+                                        .color(egui::Color32::from_rgb(90, 170, 250)),
                                 );
                             }
                         }
                         _ => {}
                     }
 
-                    if plot_ui.ctx().input(|i| i.pointer.primary_clicked()) {
+                    if !locked {
+                        let (pressed, down, released, clicked) = plot_ui.ctx().input(|i| {
+                            (
+                                i.pointer.primary_pressed(),
+                                i.pointer.primary_down(),
+                                i.pointer.primary_released(),
+                                i.pointer.primary_clicked(),
+                            )
+                        });
                         match tool {
-                            Tool::HLine => action = Some(DrawAction::AddHLine(coord.y)),
-                            Tool::VLine => action = Some(DrawAction::AddVLine(coord.x)),
-                            Tool::TrendLine | Tool::Rectangle | Tool::Fib | Tool::Measure => {
-                                action = Some(DrawAction::Click([coord.x, coord.y]))
+                            Tool::Brush => {
+                                if pressed {
+                                    brush_current.clear();
+                                    brush_current.push(snapped);
+                                } else if down && !brush_current.is_empty() {
+                                    let last = *brush_current.last().unwrap();
+                                    if (snapped[0] - last[0]).abs() > 0.15
+                                        || (snapped[1] - last[1]).abs() > 0.0
+                                    {
+                                        brush_current.push(snapped);
+                                    }
+                                }
+                                if released && brush_current.len() > 1 {
+                                    action = Some(DrawAction::AddBrush(brush_current.clone()));
+                                    brush_current.clear();
+                                }
                             }
-                            _ => {}
+                            Tool::Zoom => {
+                                if pressed {
+                                    *zoom_start = Some(raw);
+                                }
+                                if released {
+                                    if let Some(start) = zoom_start.take() {
+                                        if (raw[0] - start[0]).abs() > 1.0
+                                            && (raw[1] - start[1]).abs() > 0.0
+                                        {
+                                            action = Some(DrawAction::ZoomTo(start, raw));
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {
+                                if clicked {
+                                    match tool {
+                                        Tool::HLine => {
+                                            action = Some(DrawAction::AddHLine(snapped[1]))
+                                        }
+                                        Tool::VLine => {
+                                            action = Some(DrawAction::AddVLine(snapped[0]))
+                                        }
+                                        Tool::TrendLine
+                                        | Tool::Rectangle
+                                        | Tool::Fib
+                                        | Tool::Measure
+                                        | Tool::Pitchfork => {
+                                            action = Some(DrawAction::Click(snapped))
+                                        }
+                                        Tool::Text => {
+                                            action = Some(DrawAction::PlaceText(snapped))
+                                        }
+                                        Tool::Icon => {
+                                            action = Some(DrawAction::PlaceIcon(snapped))
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             });
 
+        for c in icon_positions {
+            draw_tool_icon(ui.painter(), c, "smiley", DRAW_COLOR);
+        }
+
         match action {
             Some(DrawAction::AddHLine(y)) => self.drawings.push(Drawn::HLine(y)),
             Some(DrawAction::AddVLine(x)) => self.drawings.push(Drawn::VLine(x)),
-            Some(DrawAction::Click(p)) => match self.pending {
-                None => self.pending = Some(p),
-                Some(start) => {
-                    let drawn = match tool {
-                        Tool::TrendLine => Drawn::Trend(start, p),
-                        Tool::Rectangle => Drawn::Rect(start, p),
-                        Tool::Fib => Drawn::Fib(start, p),
-                        Tool::Measure => Drawn::Measure(start, p),
-                        _ => Drawn::Trend(start, p),
-                    };
-                    self.drawings.push(drawn);
-                    self.pending = None;
+            Some(DrawAction::AddBrush(pts)) => self.drawings.push(Drawn::Brush(pts)),
+            Some(DrawAction::PlaceText(at)) => {
+                self.text_popup = Some(at);
+            }
+            Some(DrawAction::PlaceIcon(at)) => self.drawings.push(Drawn::Icon(at)),
+            Some(DrawAction::ZoomTo(a, b)) => {
+                self.zoom_bounds = Some((a, b));
+            }
+            Some(DrawAction::Click(p)) => {
+                if tool == Tool::Pitchfork {
+                    self.pending_points.push(p);
+                    if self.pending_points.len() == 3 {
+                        let pts = [
+                            self.pending_points[0],
+                            self.pending_points[1],
+                            self.pending_points[2],
+                        ];
+                        self.drawings.push(Drawn::Pitchfork(pts));
+                        self.pending_points.clear();
+                    }
+                } else {
+                    match self.pending {
+                        None => self.pending = Some(p),
+                        Some(start) => {
+                            let drawn = match tool {
+                                Tool::TrendLine => Drawn::Trend(start, p),
+                                Tool::Rectangle => Drawn::Rect(start, p),
+                                Tool::Fib => Drawn::Fib(start, p),
+                                Tool::Measure => Drawn::Measure(start, p),
+                                _ => Drawn::Trend(start, p),
+                            };
+                            self.drawings.push(drawn);
+                            self.pending = None;
+                        }
+                    }
                 }
-            },
+            }
             None => {}
         }
     }
@@ -1922,5 +2465,16 @@ mod axis_scaling_tests {
         // Span clamped to the 5-bar minimum, anchored at the right edge.
         assert!((scaled.max()[0] - scaled.min()[0] - 5.0).abs() < 1e-9);
         assert!((scaled.max()[0] - 200.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn magnet_snaps_to_nearest_bar_ohlc() {
+        let bars = vec![
+            OhlcvBar { date: "d1".into(), open: 100.0, high: 110.0, low: 90.0, close: 105.0, volume: 1.0 },
+            OhlcvBar { date: "d2".into(), open: 105.0, high: 120.0, low: 95.0, close: 115.0, volume: 1.0 },
+        ];
+        assert_eq!(snap_point(&bars, [0.4, 108.0], true), [0.0, 110.0]);
+        assert_eq!(snap_point(&bars, [1.6, 96.0], true), [1.0, 95.0]);
+        assert_eq!(snap_point(&bars, [0.4, 108.0], false), [0.4, 108.0]);
     }
 }

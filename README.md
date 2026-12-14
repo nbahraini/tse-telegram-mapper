@@ -42,6 +42,7 @@ cargo build --release
 - Click any symbol in the sidebar to load its chart
 - Price line chart + RSI(14) chart with 30/70 levels
 - TradingView-style scaling: wheel over the chart or date axis scales time, wheel over the price axis scales price; drag an axis to scale it, double-click an axis to reset it. Indicator panes share the time axis.
+- TradingView-style left drawing toolbar: crosshair, trend line, horizontal/vertical line, pitchfork, rectangle, Fibonacci, brush, text, icon marker, measure/ruler, zoom (drag a rectangle), magnet (snap to OHLC), lock drawings, undo, remove all. Groups with a chevron open a flyout submenu.
 - Current price and RSI zone coloring
 
 ## Architecture
