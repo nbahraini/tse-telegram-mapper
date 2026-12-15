@@ -1,0 +1,62 @@
+name: Build
+
+# Parked at ci/build.yml because the Muse GitHub App token lacks the
+# workflows permission. Move this file to .github/workflows/build.yml
+# in the GitHub web UI to activate Linux/Windows/macOS CI builds.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: linux-x64
+            artifact: tse-telegram-mapper-linux-x64
+          - os: windows-latest
+            label: windows-x64
+            artifact: tse-telegram-mapper-windows-x64.exe
+          - os: macos-latest
+            label: macos-arm64
+            artifact: tse-telegram-mapper-macos-arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux GUI dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libgl1-mesa-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --release
+
+      - name: Build release
+        run: cargo build --release
+
+      - name: Stage
+        shell: bash
+        run: |
+          mkdir -p dist
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cp target/release/tse-telegram-mapper.exe "dist/${{ matrix.artifact }}"
+          else
+            cp target/release/tse-telegram-mapper "dist/${{ matrix.artifact }}"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/
