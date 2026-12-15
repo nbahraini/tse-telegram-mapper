@@ -135,13 +135,28 @@ impl MarketClient {
                 item.get("pClosing").and_then(|v| v.as_f64()),
             ) {
                 let get = |key: &str| item.get(key).and_then(|v| v.as_f64());
+                // TSETMC reports priceFirst/priceMax/priceMin as 0 (not
+                // missing) for many days; a zero open/low would draw the
+                // candle body/wick all the way down to 0. Repair any
+                // non-positive field to the close, and drop bars whose
+                // close itself is invalid.
+                if !(close > 0.0 && close.is_finite()) {
+                    continue;
+                }
+                let valid = |v: Option<f64>| v.filter(|x| *x > 0.0 && x.is_finite());
+                let open = valid(get("priceFirst")).unwrap_or(close);
+                let high = valid(get("priceMax")).unwrap_or(close).max(open).max(close);
+                let low = valid(get("priceMin")).unwrap_or(close).min(open).min(close);
+                let volume = get("qTotTran5J")
+                    .filter(|v| *v >= 0.0 && v.is_finite())
+                    .unwrap_or(0.0);
                 history.push(Bar {
                     date: date.to_string(),
-                    open: get("priceFirst").unwrap_or(close),
-                    high: get("priceMax").unwrap_or(close),
-                    low: get("priceMin").unwrap_or(close),
+                    open,
+                    high,
+                    low,
                     close,
-                    volume: get("qTotTran5J").unwrap_or(0.0),
+                    volume,
                 });
             }
         }

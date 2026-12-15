@@ -1316,6 +1316,14 @@ fn draw_candles(
     start: usize,
 ) {
     for (j, &(o, h, l, c)) in candles.iter().enumerate() {
+        // Defensive: never draw a candle from/to a non-positive price
+        // (bad feed fields); repair to the close like the data layer does.
+        if !(c > 0.0 && c.is_finite()) {
+            continue;
+        }
+        let o = if o > 0.0 && o.is_finite() { o } else { c };
+        let h = if h > 0.0 && h.is_finite() { h.max(o).max(c) } else { o.max(c) };
+        let l = if l > 0.0 && l.is_finite() { l.min(o).min(c) } else { o.min(c) };
         let x = (start + j) as f64;
         let color = if c >= o { GREEN } else { RED };
         plot_ui.line(
