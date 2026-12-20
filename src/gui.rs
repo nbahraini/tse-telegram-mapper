@@ -13,6 +13,11 @@ use crate::market::{Bar as OhlcvBar, MarketClient};
 use crate::parser::extract_symbols;
 use crate::rtl;
 use crate::telegram::fetch_channel_messages;
+use crate::alerts::{AlertKind, AlertStore, Snapshot};
+use crate::bot_protocol::{BotEnvelope, BotMode, BotRequest, BotResponse};
+use std::io::{BufRead, Write};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Mutex;
 
 /// Install Vazirmatn (open-source Persian font, SIL OFL) so Persian/Arabic
 /// glyphs render instead of empty boxes. egui's bundled fonts have no
@@ -67,6 +72,17 @@ enum RightPanel {
     None,
     Symbols,
     Indicators,
+    Alerts,
+    Bot,
+}
+
+#[derive(Clone)]
+struct OrderTicket {
+    symbol: String,
+    side: String,
+    quantity: u64,
+    price_rial: f64,
+    source: String,
 }
 
 #[derive(Clone)]
@@ -146,11 +162,39 @@ pub struct AppState {
     show_backtest: bool,
     bt_strategy: Strategy,
     bt_result: Option<BacktestResult>,
+    // Signal alerts
+    alert_store: AlertStore,
+    alert_rx: Receiver<Snapshot>,
+    watch_symbols: Arc<Mutex<Vec<String>>>,
+    unacked_alerts: usize,
+    alert_symbol: String,
+    alert_kind: AlertKind,
+    alert_threshold: String,
+    alert_action_side: String,
+    alert_action_qty: String,
+    // Bot plugin (external process)
+    bot_stdin: Option<std::process::ChildStdin>,
+    bot_child: Option<std::process::Child>,
+    bot_rx: Option<Receiver<BotResponse>>,
+    bot_next_id: u64,
+    bot_mode: BotMode,
+    bot_token_input: String,
+    bot_log: Vec<String>,
+    bot_killed: bool,
+    tickets: Vec<OrderTicket>,
+    ticket_symbol: String,
+    ticket_side: String,
+    ticket_qty: String,
+    ticket_price: String,
 }
 
 
 impl Default for AppState {
     fn default() -> Self {
+        let alert_store = AlertStore::load();
+        let watch_symbols = Arc::new(Mutex::new(alert_store.watched_symbols()));
+        let (alert_tx, alert_rx) = channel::<Snapshot>();
+        spawn_alert_poller(watch_symbols.clone(), alert_tx);
         Self {
             rt: Arc::new(Runtime::new().expect("tokio runtime")),
             symbol_input: String::new(),
@@ -197,6 +241,28 @@ impl Default for AppState {
             show_backtest: false,
             bt_strategy: Strategy::SmaCross,
             bt_result: None,
+            alert_store,
+            alert_rx,
+            watch_symbols,
+            unacked_alerts: 0,
+            alert_symbol: String::new(),
+            alert_kind: AlertKind::PriceAbove,
+            alert_threshold: String::new(),
+            alert_action_side: "none".to_string(),
+            alert_action_qty: String::new(),
+            bot_stdin: None,
+            bot_child: None,
+            bot_rx: None,
+            bot_next_id: 0,
+            bot_mode: BotMode::Paper,
+            bot_token_input: String::new(),
+            bot_log: Vec::new(),
+            bot_killed: false,
+            tickets: Vec::new(),
+            ticket_symbol: String::new(),
+            ticket_side: "buy".to_string(),
+            ticket_qty: String::new(),
+            ticket_price: String::new(),
         }
     }
 }
@@ -816,6 +882,88 @@ fn symbol_text_edit(ui: &mut egui::Ui, text: &mut String) -> bool {
     submitted
 }
 
+
+/// Background poller: every TSE_ALERT_POLL_SECS (default 60) fetch a
+/// snapshot for each watched symbol and send it to the UI thread.
+fn spawn_alert_poller(watch: Arc<Mutex<Vec<String>>>, tx: Sender<Snapshot>) {
+    std::thread::spawn(move || {
+        let rt = match Runtime::new() {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        let poll_secs: u64 = std::env::var("TSE_ALERT_POLL_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(60)
+            .max(5);
+        loop {
+            let symbols = watch.lock().map(|w| w.clone()).unwrap_or_default();
+            for symbol in symbols {
+                let snap = rt.block_on(async {
+                    let client = MarketClient::new();
+                    let info = client.lookup_symbol(&symbol).await.ok()?;
+                    let hist = client.get_history(&info.ins_code, 60).await.ok()?;
+                    let prices: Vec<f64> = hist.iter().map(|b| b.close).collect();
+                    let sma20 = sma_series(&prices, 20).last().map(|&(_, v)| v);
+                    let vol_ratio = if hist.len() > 20 {
+                        let prev: f64 =
+                            hist[hist.len() - 21..hist.len() - 1].iter().map(|b| b.volume).sum::<f64>()
+                                / 20.0;
+                        if prev > 0.0 {
+                            Some(hist.last().unwrap().volume / prev)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let change_pct = if prices.len() >= 2 {
+                        let prev = prices[prices.len() - 2];
+                        if prev > 0.0 {
+                            Some((prices[prices.len() - 1] - prev) / prev * 100.0)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    Some(Snapshot {
+                        symbol: symbol.clone(),
+                        last_price: info.last_price.or_else(|| prices.last().copied()),
+                        rsi: calculate_rsi(&prices, 14),
+                        sma20,
+                        volume_ratio: vol_ratio,
+                        daily_change_pct: change_pct,
+                    })
+                });
+                if let Some(snap) = snap {
+                    if tx.send(snap).is_err() {
+                        return;
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(poll_secs));
+        }
+    });
+}
+
+fn bot_plugin_path() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("TSE_BOT_PLUGIN") {
+        return std::path::PathBuf::from(p);
+    }
+    let name = if cfg!(windows) {
+        "tse-bot-plugin.exe"
+    } else {
+        "tse-bot-plugin"
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            return dir.join(name);
+        }
+    }
+    std::path::PathBuf::from(name)
+}
+
 impl AppState {
     fn view_start(&self) -> usize {
         match self.range {
@@ -835,8 +983,149 @@ impl AppState {
     }
 }
 
+
+impl AppState {
+    fn sync_watch_symbols(&self) {
+        if let Ok(mut w) = self.watch_symbols.lock() {
+            *w = self.alert_store.watched_symbols();
+        }
+    }
+
+    fn bot_running(&self) -> bool {
+        self.bot_stdin.is_some()
+    }
+
+    fn bot_start(&mut self) {
+        if self.bot_running() {
+            return;
+        }
+        let path = bot_plugin_path();
+        match std::process::Command::new(&path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(mut child) => {
+                let stdout = child.stdout.take();
+                self.bot_stdin = child.stdin.take();
+                self.bot_child = Some(child);
+                let (tx, rx) = channel::<BotResponse>();
+                if let Some(out) = stdout {
+                    std::thread::spawn(move || {
+                        for line in std::io::BufReader::new(out).lines() {
+                            if let Ok(line) = line {
+                                if let Ok(resp) = serde_json::from_str::<BotResponse>(&line) {
+                                    if tx.send(resp).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+                self.bot_rx = Some(rx);
+                self.bot_log
+                    .push(format!("bot plugin started: {}", path.display()));
+                self.bot_send(BotRequest::Hello);
+                self.bot_send(BotRequest::SetMode { mode: self.bot_mode });
+            }
+            Err(e) => {
+                self.bot_log.push(format!(
+                    "cannot start bot plugin {}: {e} (keep tse-bot-plugin beside the app)",
+                    path.display()
+                ));
+            }
+        }
+    }
+
+    fn bot_stop(&mut self) {
+        if self.bot_running() {
+            self.bot_send(BotRequest::Shutdown);
+        }
+        self.bot_stdin = None;
+        if let Some(mut child) = self.bot_child.take() {
+            let _ = child.wait();
+        }
+        self.bot_rx = None;
+        self.bot_log.push("bot plugin stopped".to_string());
+    }
+
+    fn bot_send(&mut self, request: BotRequest) {
+        self.bot_next_id += 1;
+        let env = BotEnvelope {
+            id: self.bot_next_id,
+            request,
+        };
+        if let Some(stdin) = self.bot_stdin.as_mut() {
+            if let Ok(line) = serde_json::to_string(&env) {
+                if writeln!(stdin, "{line}").is_err() || stdin.flush().is_err() {
+                    self.bot_log.push("bot plugin pipe broken — restart it".to_string());
+                    self.bot_stdin = None;
+                }
+            }
+        } else {
+            self.bot_log
+                .push("bot plugin not running — start it first".to_string());
+        }
+    }
+
+    /// Drain alert snapshots + bot responses. Called every frame.
+    fn poll_alerts_and_bot(&mut self, ctx: &egui::Context) {
+        let mut fired_any = false;
+        while let Ok(snap) = self.alert_rx.try_recv() {
+            let fired = self.alert_store.evaluate_detailed(&snap);
+            for (alert, msg) in fired {
+                fired_any = true;
+                self.unacked_alerts += 1;
+                self.status = format!("ALERT: {msg}");
+                if let (Some(side), true) = (&alert.action_side, alert.action_qty > 0) {
+                    if let Some(price) = snap.last_price {
+                        self.tickets.push(OrderTicket {
+                            symbol: alert.symbol.clone(),
+                            side: side.clone(),
+                            quantity: alert.action_qty,
+                            price_rial: price,
+                            source: msg.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        if fired_any {
+            self.alert_store.save();
+        }
+        if let Some(rx) = &self.bot_rx {
+            while let Ok(resp) = rx.try_recv() {
+                if resp.ok {
+                    let text = resp
+                        .result
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "ok".to_string());
+                    let text: String = text.chars().take(300).collect();
+                    self.bot_log.push(format!("#{} {text}", resp.id));
+                } else {
+                    self.bot_log.push(format!(
+                        "#{} ERROR: {}",
+                        resp.id,
+                        resp.error.unwrap_or_default()
+                    ));
+                }
+                if self.bot_log.len() > 100 {
+                    let excess = self.bot_log.len() - 100;
+                    self.bot_log.drain(..excess);
+                }
+            }
+        }
+        if !self.alert_store.alerts.is_empty() || self.bot_running() {
+            ctx.request_repaint_after(std::time::Duration::from_secs(2));
+        }
+    }
+}
+
 impl eframe::App for AppState {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_alerts_and_bot(ctx);
         let black_frame = egui::Frame::none()
             .fill(TV_BLACK)
             .inner_margin(egui::Margin::symmetric(8.0, 5.0));
@@ -883,6 +1172,26 @@ impl eframe::App for AppState {
                         self.right_panel = RightPanel::Symbols;
                     }
                     ui.toggle_value(&mut self.show_backtest, "Strategy Tester");
+                    let alerts_label = if self.unacked_alerts > 0 {
+                        format!("Alerts ({})", self.unacked_alerts)
+                    } else {
+                        "Alerts".to_string()
+                    };
+                    if ui.button(alerts_label).clicked() {
+                        self.right_panel = if self.right_panel == RightPanel::Alerts {
+                            RightPanel::None
+                        } else {
+                            RightPanel::Alerts
+                        };
+                        self.unacked_alerts = 0;
+                    }
+                    if ui.button("Bot").clicked() {
+                        self.right_panel = if self.right_panel == RightPanel::Bot {
+                            RightPanel::None
+                        } else {
+                            RightPanel::Bot
+                        };
+                    }
                     ui.with_layout(
                         egui::Layout::right_to_left(egui::Align::Center),
                         |ui| {
@@ -1079,6 +1388,21 @@ impl eframe::App for AppState {
                     if rail_button(ui, "BT", self.show_backtest) {
                         self.show_backtest = !self.show_backtest;
                     }
+                    if rail_button(ui, "AL", self.right_panel == RightPanel::Alerts) {
+                        self.right_panel = if self.right_panel == RightPanel::Alerts {
+                            RightPanel::None
+                        } else {
+                            RightPanel::Alerts
+                        };
+                        self.unacked_alerts = 0;
+                    }
+                    if rail_button(ui, "BOT", self.right_panel == RightPanel::Bot) {
+                        self.right_panel = if self.right_panel == RightPanel::Bot {
+                            RightPanel::None
+                        } else {
+                            RightPanel::Bot
+                        };
+                    }
                 });
             });
 
@@ -1145,6 +1469,258 @@ impl eframe::App for AppState {
                         ui.separator();
                         ui.label("Wheel on chart/date axis scales time; wheel on price axis scales price. Drag an axis to scale it; double-click an axis to reset it.");
                         ui.label("Pick a tool on the left rail, then click the chart to draw.");
+                    }
+
+                    RightPanel::Alerts => {
+                        ui.heading("Signal Alerts");
+                        ui.label("Checked every 60s while the app runs. Fires on crossing, re-arms automatically.");
+                        ui.separator();
+                        ui.label("Symbol");
+                        ui.text_edit_singleline(&mut self.alert_symbol);
+                        if ui.button("Use current symbol").clicked() {
+                            self.alert_symbol = self.current_symbol.clone();
+                        }
+                        egui::ComboBox::from_label("Condition")
+                            .selected_text(self.alert_kind.label())
+                            .show_ui(ui, |ui| {
+                                for kind in AlertKind::ALL {
+                                    ui.selectable_value(&mut self.alert_kind, kind, kind.label());
+                                }
+                            });
+                        if self.alert_kind.needs_threshold() {
+                            ui.label("Threshold (price Rial / RSI / ratio / %)");
+                            ui.text_edit_singleline(&mut self.alert_threshold);
+                        }
+                        ui.separator();
+                        ui.label("Bot action on fire (optional ticket, manual confirm)");
+                        egui::ComboBox::from_label("Action")
+                            .selected_text(self.alert_action_side.clone())
+                            .show_ui(ui, |ui| {
+                                for side in ["none", "buy", "sell"] {
+                                    ui.selectable_value(
+                                        &mut self.alert_action_side,
+                                        side.to_string(),
+                                        side,
+                                    );
+                                }
+                            });
+                        if self.alert_action_side != "none" {
+                            ui.label("Quantity");
+                            ui.text_edit_singleline(&mut self.alert_action_qty);
+                        }
+                        if ui.button("Add alert").clicked() {
+                            let symbol = self.alert_symbol.trim().to_string();
+                            let threshold: f64 =
+                                self.alert_threshold.trim().parse().unwrap_or(0.0);
+                            if !symbol.is_empty()
+                                && (!self.alert_kind.needs_threshold() || threshold > 0.0)
+                            {
+                                let id = self.alert_store.add(symbol, self.alert_kind, threshold);
+                                if self.alert_action_side != "none" {
+                                    let qty: u64 =
+                                        self.alert_action_qty.trim().parse().unwrap_or(0);
+                                    if let Some(a) =
+                                        self.alert_store.alerts.iter_mut().find(|a| a.id == id)
+                                    {
+                                        a.action_side = Some(self.alert_action_side.clone());
+                                        a.action_qty = qty;
+                                    }
+                                }
+                                self.alert_store.save();
+                                self.sync_watch_symbols();
+                                self.status = "Alert added".to_string();
+                            } else {
+                                self.status =
+                                    "Alert needs a symbol and a positive threshold".to_string();
+                            }
+                        }
+                        ui.separator();
+                        let mut changed = false;
+                        let mut remove_id: Option<u64> = None;
+                        egui::ScrollArea::vertical()
+                            .id_salt("alerts_list")
+                            .max_height(260.0)
+                            .show(ui, |ui| {
+                                for alert in &mut self.alert_store.alerts {
+                                    ui.horizontal(|ui| {
+                                        if ui.checkbox(&mut alert.enabled, "").changed() {
+                                            changed = true;
+                                        }
+                                        ui.label(rtl::visual(&alert.describe()));
+                                        if ui.small_button("x").clicked() {
+                                            remove_id = Some(alert.id);
+                                        }
+                                    });
+                                    if let Some(t) = &alert.last_triggered {
+                                        ui.label(format!("  last fired {t}"));
+                                    }
+                                }
+                            });
+                        if let Some(id) = remove_id {
+                            self.alert_store.alerts.retain(|a| a.id != id);
+                            changed = true;
+                        }
+                        if changed {
+                            self.alert_store.save();
+                            self.sync_watch_symbols();
+                        }
+                        ui.separator();
+                        if ui
+                            .checkbox(
+                                &mut self.alert_store.channel_new_symbol,
+                                "Alert on new symbol in channel scan",
+                            )
+                            .changed()
+                        {
+                            self.alert_store.save();
+                        }
+                        ui.separator();
+                        ui.heading("Alert log");
+                        if ui.button("Clear log").clicked() {
+                            self.alert_store.log.clear();
+                            self.alert_store.save();
+                        }
+                        egui::ScrollArea::vertical()
+                            .id_salt("alert_log")
+                            .show(ui, |ui| {
+                                for line in self.alert_store.log.iter().rev().take(50) {
+                                    ui.label(rtl::visual(line));
+                                }
+                            });
+                    }
+                    RightPanel::Bot => {
+                        ui.heading("Trading Bot (external plugin)");
+                        ui.label("Separate tse-bot-plugin process. Paper by default; live orders always need your confirmation click.");
+                        ui.separator();
+                        if self.bot_running() {
+                            if ui.button("Stop plugin").clicked() {
+                                self.bot_stop();
+                            }
+                        } else if ui.button("Start plugin").clicked() {
+                            self.bot_start();
+                        }
+                        ui.separator();
+                        ui.label("Mode");
+                        for mode in [BotMode::Paper, BotMode::MofidDry, BotMode::MofidLive] {
+                            if ui
+                                .radio(self.bot_mode == mode, mode.label())
+                                .clicked()
+                            {
+                                self.bot_mode = mode;
+                                if self.bot_running() {
+                                    self.bot_send(BotRequest::SetMode { mode });
+                                }
+                            }
+                        }
+                        if self.bot_mode == BotMode::MofidLive {
+                            ui.colored_label(
+                                RED,
+                                "LIVE: confirmed orders trade real money on your Mofid account.",
+                            );
+                        }
+                        ui.separator();
+                        ui.label("EasyTrader session token (from your own login; kept in plugin memory only, never saved)");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.bot_token_input)
+                                .password(true),
+                        );
+                        if ui.button("Send token to plugin").clicked() {
+                            let token = std::mem::take(&mut self.bot_token_input);
+                            self.bot_send(BotRequest::SetToken { token });
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.button("Status").clicked() {
+                                self.bot_send(BotRequest::Status);
+                            }
+                            if ui.button("List orders").clicked() {
+                                self.bot_send(BotRequest::ListOrders);
+                            }
+                        });
+                        if ui
+                            .checkbox(&mut self.bot_killed, "KILL SWITCH (block all orders)")
+                            .changed()
+                        {
+                            let killed = self.bot_killed;
+                            self.bot_send(BotRequest::Kill { enabled: killed });
+                        }
+                        ui.separator();
+                        ui.heading("Manual order ticket");
+                        ui.label("Symbol");
+                        ui.text_edit_singleline(&mut self.ticket_symbol);
+                        egui::ComboBox::from_label("Side")
+                            .selected_text(self.ticket_side.clone())
+                            .show_ui(ui, |ui| {
+                                for side in ["buy", "sell"] {
+                                    ui.selectable_value(
+                                        &mut self.ticket_side,
+                                        side.to_string(),
+                                        side,
+                                    );
+                                }
+                            });
+                        ui.label("Quantity");
+                        ui.text_edit_singleline(&mut self.ticket_qty);
+                        ui.label("Price (Rial)");
+                        ui.text_edit_singleline(&mut self.ticket_price);
+                        if ui.button("Add ticket").clicked() {
+                            let qty: u64 = self.ticket_qty.trim().parse().unwrap_or(0);
+                            let price: f64 = self.ticket_price.trim().parse().unwrap_or(0.0);
+                            if !self.ticket_symbol.trim().is_empty() && qty > 0 && price > 0.0 {
+                                self.tickets.push(OrderTicket {
+                                    symbol: self.ticket_symbol.trim().to_string(),
+                                    side: self.ticket_side.clone(),
+                                    quantity: qty,
+                                    price_rial: price,
+                                    source: "manual ticket".to_string(),
+                                });
+                            }
+                        }
+                        ui.separator();
+                        ui.heading(format!("Pending tickets ({})", self.tickets.len()));
+                        let mut act: Option<(usize, bool)> = None;
+                        for (i, t) in self.tickets.iter().enumerate() {
+                            ui.label(rtl::visual(&format!(
+                                "{} {} x {} @ {} Rial",
+                                t.side, t.symbol, t.quantity, fmt_num(t.price_rial)
+                            )));
+                            ui.label(rtl::visual(&t.source));
+                            ui.horizontal(|ui| {
+                                let confirm_label = if self.bot_mode == BotMode::MofidLive {
+                                    "CONFIRM LIVE ORDER"
+                                } else {
+                                    "Confirm order"
+                                };
+                                if ui.button(confirm_label).clicked() {
+                                    act = Some((i, true));
+                                }
+                                if ui.button("Reject").clicked() {
+                                    act = Some((i, false));
+                                }
+                            });
+                            ui.separator();
+                        }
+                        if let Some((i, confirm)) = act {
+                            let t = self.tickets.remove(i);
+                            if confirm {
+                                self.bot_send(BotRequest::PlaceOrder {
+                                    symbol: t.symbol,
+                                    side: t.side,
+                                    quantity: t.quantity,
+                                    price_rial: t.price_rial,
+                                    dry_run: self.bot_mode == BotMode::MofidDry,
+                                    confirm_live: self.bot_mode == BotMode::MofidLive,
+                                });
+                            }
+                        }
+                        ui.separator();
+                        ui.heading("Bot log");
+                        egui::ScrollArea::vertical()
+                            .id_salt("bot_log")
+                            .show(ui, |ui| {
+                                for line in self.bot_log.iter().rev().take(60) {
+                                    ui.label(rtl::visual(line));
+                                }
+                            });
                     }
                     RightPanel::None => {}
                 });
@@ -2379,6 +2955,21 @@ impl AppState {
 
         match result {
             Ok(map) => {
+                if self.alert_store.channel_new_symbol && !self.channel_symbols.is_empty() {
+                    let old: std::collections::HashSet<&String> =
+                        self.channel_symbols.iter().map(|(s, _)| s).collect();
+                    for sym in map.keys() {
+                        if !old.contains(sym) {
+                            let when =
+                                chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
+                            self.alert_store
+                                .log
+                                .push(format!("[{when}] new channel symbol: {sym}"));
+                            self.unacked_alerts += 1;
+                        }
+                    }
+                    self.alert_store.save();
+                }
                 self.channel_symbols = map.into_iter().collect();
                 self.status = format!("Found {} symbols from channel", self.channel_symbols.len());
             }

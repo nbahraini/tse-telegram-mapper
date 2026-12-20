@@ -9,6 +9,8 @@ mod indicators;
 mod gui;
 mod rtl;
 mod backtest;
+mod alerts;
+mod bot_protocol;
 
 #[derive(Parser)]
 #[command(name = "tse-mapper", about = "Monitor @crypto0commander and map Iranian stock symbols to TSE / TradingView analysis")]

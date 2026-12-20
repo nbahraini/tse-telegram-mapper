@@ -52,8 +52,10 @@ jobs:
           mkdir -p dist
           if [ "$RUNNER_OS" = "Windows" ]; then
             cp target/release/tse-telegram-mapper.exe "dist/${{ matrix.artifact }}"
+            cp target/release/tse-bot-plugin.exe dist/tse-bot-plugin.exe
           else
             cp target/release/tse-telegram-mapper "dist/${{ matrix.artifact }}"
+            cp target/release/tse-bot-plugin dist/tse-bot-plugin
           fi
 
       - uses: actions/upload-artifact@v4
