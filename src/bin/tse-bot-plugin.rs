@@ -182,17 +182,23 @@ impl Plugin {
                 .ok_or("symbols/all response has no 'symbols' list")?;
             self.symbols_cache = Some(symbols);
         }
-        let target = symbol.trim();
+        let target = normalize_symbol(symbol);
         let found = self
             .symbols_cache
             .as_ref()
             .unwrap()
             .iter()
             .find(|s| {
-                s.get("symbolName").and_then(|v| v.as_str()).map(|x| x.trim())
-                    == Some(target)
-                    || s.get("title").and_then(|v| v.as_str()).map(|x| x.trim())
-                        == Some(target)
+                s.get("symbolName")
+                    .and_then(|v| v.as_str())
+                    .map(normalize_symbol)
+                    .as_deref()
+                    == Some(&target)
+                    || s.get("title")
+                        .and_then(|v| v.as_str())
+                        .map(normalize_symbol)
+                        .as_deref()
+                        == Some(&target)
             })
             .cloned()
             .ok_or_else(|| format!("symbol {symbol:?} not found in EasyTrader symbol list"))?;
@@ -204,7 +210,7 @@ impl Plugin {
         let name = found
             .get("symbolName")
             .and_then(|v| v.as_str())
-            .unwrap_or(target)
+            .unwrap_or(symbol.trim())
             .to_string();
         // Commission ratios from market data; fall back to defaults.
         let (mut buy_c, mut sell_c) = (BUY_COMMISSION, SELL_COMMISSION);
@@ -309,6 +315,14 @@ impl Plugin {
                 } else {
                     notional * (1.0 - commission_rate)
                 };
+                if side == "sell" {
+                    let held = self.paper.positions.get(&symbol).copied().unwrap_or(0);
+                    if held < quantity as i64 {
+                        return Err(format!(
+                            "paper account: cannot sell {quantity} x {symbol}, you hold {held} (no short selling on TSE)"
+                        ));
+                    }
+                }
                 if side == "buy" && total > self.paper.cash_rial {
                     return Err(format!(
                         "paper account: need {total:.0} Rial, cash is {:.0}",
@@ -370,13 +384,57 @@ impl Plugin {
                     }
                 }
                 self.last_submit = Some(Instant::now());
-                let resp = self
+                let resp = match self
                     .mofid_request(
                         reqwest::Method::POST,
                         "/core/api/v2/order",
                         Some(payload),
                     )
-                    .await?;
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        // A timeout/connection error is ambiguous: the order
+                        // may have reached the broker. Check the order list
+                        // for a matching open order before reporting, so the
+                        // user does not retry into a duplicate.
+                        let mut note = String::from(
+                            "DO NOT retry blindly — press List orders and check first.",
+                        );
+                        if let Ok(list) = self
+                            .mofid_request(reqwest::Method::GET, "/core/api/order", None)
+                            .await
+                        {
+                            if let Some(orders) =
+                                list.get("orders").and_then(|v| v.as_array())
+                            {
+                                let side_code = if side == "buy" { 0 } else { 1 };
+                                let matches: Vec<String> = orders
+                                    .iter()
+                                    .map(|item| item.get("order").unwrap_or(item))
+                                    .filter(|o: &&serde_json::Value| {
+                                        o.get("symbolIsin").and_then(|v| v.as_str())
+                                            == Some(&isin)
+                                            && o.get("side").and_then(|v| v.as_i64())
+                                                == Some(side_code)
+                                            && o.get("quantity").and_then(|v| v.as_u64())
+                                                == Some(quantity)
+                                    })
+                                    .filter_map(|o| {
+                                        o.get("id").map(|id| id.to_string())
+                                    })
+                                    .collect();
+                                if !matches.is_empty() {
+                                    note = format!(
+                                        "possible matching order(s) already on the book: id {} — check List orders before any retry.",
+                                        matches.join(", ")
+                                    );
+                                }
+                            }
+                        }
+                        return Err(format!("live submit failed: {e}. {note}"));
+                    }
+                };
                 Ok(serde_json::json!({
                     "live": true, "symbol": name, "isin": isin, "broker_response": resp
                 }))
@@ -469,6 +527,22 @@ impl Plugin {
     }
 }
 
+/// Normalize Persian/Arabic letter variants so symbol matching does not
+/// fail on ي/ی, ك/ک, ة/ه, ZWNJ or spacing differences.
+fn normalize_symbol(s: &str) -> String {
+    s.chars()
+        .filter(|c| !matches!(c, '\u{200c}' | '\u{200d}' | ' ' | '\t'))
+        .map(|c| match c {
+            '\u{064a}' => '\u{06cc}', // ي -> ی
+            '\u{0643}' => '\u{06a9}', // ك -> ک
+            '\u{0629}' => '\u{0647}', // ة -> ه
+            '\u{0624}' => '\u{0648}', // ؤ -> و
+            '\u{0625}' | '\u{0623}' => '\u{0627}', // إ/أ -> ا
+            other => other,
+        })
+        .collect()
+}
+
 /// EasyTrader createDateTime format (en-US, Tehran time): "MM/DD/YYYY, h:mm:ss AM"
 fn create_datetime_tehran() -> String {
     let now = chrono::Utc::now() + chrono::Duration::minutes(210);
@@ -504,5 +578,17 @@ fn main() {
         if shutdown {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_symbol;
+
+    #[test]
+    fn normalizes_arabic_variants() {
+        assert_eq!(normalize_symbol("فولاد"), normalize_symbol("فولاد"));
+        assert_eq!(normalize_symbol("\u{0643}گل"), normalize_symbol("کگل"));
+        assert_eq!(normalize_symbol("خودرو\u{200c}"), normalize_symbol("خودرو"));
     }
 }

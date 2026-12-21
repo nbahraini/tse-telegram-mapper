@@ -83,6 +83,8 @@ struct OrderTicket {
     quantity: u64,
     price_rial: f64,
     source: String,
+    mode_at_creation: BotMode,
+    created: std::time::Instant,
 }
 
 #[derive(Clone)]
@@ -1029,6 +1031,11 @@ impl AppState {
                     .push(format!("bot plugin started: {}", path.display()));
                 self.bot_send(BotRequest::Hello);
                 self.bot_send(BotRequest::SetMode { mode: self.bot_mode });
+                if self.bot_killed {
+                    self.bot_send(BotRequest::Kill { enabled: true });
+                    self.bot_log
+                        .push("kill switch re-applied to restarted plugin".to_string());
+                }
             }
             Err(e) => {
                 self.bot_log.push(format!(
@@ -1087,6 +1094,8 @@ impl AppState {
                             quantity: alert.action_qty,
                             price_rial: price,
                             source: msg.clone(),
+                            mode_at_creation: self.bot_mode,
+                            created: std::time::Instant::now(),
                         });
                     }
                 }
@@ -1672,6 +1681,8 @@ impl eframe::App for AppState {
                                     quantity: qty,
                                     price_rial: price,
                                     source: "manual ticket".to_string(),
+                                    mode_at_creation: self.bot_mode,
+                                    created: std::time::Instant::now(),
                                 });
                             }
                         }
@@ -1700,8 +1711,22 @@ impl eframe::App for AppState {
                             ui.separator();
                         }
                         if let Some((i, confirm)) = act {
-                            let t = self.tickets.remove(i);
-                            if confirm {
+                            let t = self.tickets[i].clone();
+                            let stale = t.created.elapsed()
+                                > std::time::Duration::from_secs(30 * 60);
+                            if confirm && (t.mode_at_creation != self.bot_mode || stale) {
+                                self.bot_log.push(format!(
+                                    "ticket blocked: created in {} mode {} min ago, current mode is {} — reject it and create a fresh ticket at a current price",
+                                    t.mode_at_creation.label(),
+                                    t.created.elapsed().as_secs() / 60,
+                                    self.bot_mode.label()
+                                ));
+                                self.status =
+                                    "Ticket blocked (mode changed or stale) — see Bot log"
+                                        .to_string();
+                            } else {
+                                self.tickets.remove(i);
+                                if confirm {
                                 self.bot_send(BotRequest::PlaceOrder {
                                     symbol: t.symbol,
                                     side: t.side,
@@ -1710,6 +1735,7 @@ impl eframe::App for AppState {
                                     dry_run: self.bot_mode == BotMode::MofidDry,
                                     confirm_live: self.bot_mode == BotMode::MofidLive,
                                 });
+                                }
                             }
                         }
                         ui.separator();
