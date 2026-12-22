@@ -10,6 +10,7 @@ mod gui;
 mod rtl;
 mod backtest;
 mod alerts;
+mod parallel;
 mod bot_protocol;
 
 #[derive(Parser)]

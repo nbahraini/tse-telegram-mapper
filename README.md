@@ -44,6 +44,7 @@ cargo build --release
 - TradingView-style scaling: wheel over the chart or date axis scales time, wheel over the price axis scales price; drag an axis to scale it, double-click an axis to reset it. Indicator panes share the time axis.
 - TradingView-style left drawing toolbar: crosshair, trend line, horizontal/vertical line, pitchfork, rectangle, Fibonacci, brush, text, icon marker, measure/ruler, zoom (drag a rectangle), magnet (snap to OHLC), lock drawings, undo, remove all. Groups with a chevron open a flyout submenu.
 - Current price and RSI zone coloring
+- Parallel markets (بازارهای موازی) view: TSE index vs free dollar, 18k gold, Emami coin, euro, gold ounce, Bitcoin — daily history from TGJU (unofficial, cached in `parallel-cache.json`), normalized cumulative-growth chart (1Y/3Y/5Y/10Y/All), rolling 3-month return cycle chart, returns table (1m–3y), daily-return correlations vs TSE and vs dollar, cycle-phase ranking (leading/rising/cooling/lagging), dollar→TSE lead-lag estimate, and per-market last-data dates. Housing/car excluded: no reliable daily series.
 - Signal alerts (Alerts panel): price/RSI/SMA20-cross/volume-spike/daily-move conditions on any symbols, checked every 60s, fire on crossing and re-arm; optional new-symbol alert from channel scans; persisted in `alerts.json` beside the app
 - Trading bot as an external plugin (`tse-bot-plugin`, keep it beside the app): separate process, JSON-lines protocol. Paper mode by default (simulated fills, `paper-portfolio.json`); Mofid dry-run builds real EasyTrader order payloads without submitting; Mofid LIVE submits real orders only after your explicit confirmation click per order. Alerts can create order tickets for manual confirmation — nothing auto-submits. Kill switch, per-order value cap (default 50M Toman), 5M Rial minimum, 400ms submit spacing. Your EasyTrader session token is pasted from your own login and held in plugin memory only, never saved or logged. The EasyTrader MTS endpoints are unofficial (documented by the MIT-licensed autotrade-mofid project) and can change; automated access outside the licensed algorithmic framework is monitored by SEO — use live mode at your own risk.
 
@@ -57,6 +58,7 @@ src/
 ├── parser.rs     # Symbol extraction
 ├── market.rs     # TSETMC client
 ├── indicators.rs # RSI + indicator series
+├── parallel.rs   # parallel-markets data + cycle analytics
 ├── alerts.rs     # signal alert engine + persistence
 ├── bot_protocol.rs # app <-> bot plugin JSON-lines protocol
 ├── bin/tse-bot-plugin.rs # external trading-bot plugin (paper / Mofid)

@@ -14,6 +14,7 @@ use crate::parser::extract_symbols;
 use crate::rtl;
 use crate::telegram::fetch_channel_messages;
 use crate::alerts::{AlertKind, AlertStore, Snapshot};
+use crate::parallel::{self, ParallelCache};
 use crate::bot_protocol::{BotEnvelope, BotMode, BotRequest, BotResponse};
 use std::io::{BufRead, Write};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -188,6 +189,10 @@ pub struct AppState {
     ticket_side: String,
     ticket_qty: String,
     ticket_price: String,
+    // Parallel markets view
+    show_parallel: bool,
+    parallel_cache: Option<ParallelCache>,
+    parallel_years: f64,
 }
 
 
@@ -265,6 +270,9 @@ impl Default for AppState {
             ticket_side: "buy".to_string(),
             ticket_qty: String::new(),
             ticket_price: String::new(),
+            show_parallel: false,
+            parallel_cache: ParallelCache::load(),
+            parallel_years: 5.0,
         }
     }
 }
@@ -1194,6 +1202,15 @@ impl eframe::App for AppState {
                         };
                         self.unacked_alerts = 0;
                     }
+                    if ui
+                        .selectable_label(self.show_parallel, rtl::visual("بازارهای موازی"))
+                        .clicked()
+                    {
+                        self.show_parallel = !self.show_parallel;
+                        if self.show_parallel && self.parallel_cache.is_none() {
+                            self.refresh_parallel();
+                        }
+                    }
                     if ui.button("Bot").clicked() {
                         self.right_panel = if self.right_panel == RightPanel::Bot {
                             RightPanel::None
@@ -1808,7 +1825,9 @@ impl eframe::App for AppState {
                 v.widgets.noninteractive.fg_stroke =
                     egui::Stroke::new(1.0, egui::Color32::from_rgb(120, 126, 140));
 
-                if !self.current_symbol.is_empty() {
+                if self.show_parallel {
+                    self.parallel_view(ui);
+                } else if !self.current_symbol.is_empty() {
                     // TradingView-style legend header
                     if let Some(last) = self.bars.last() {
                         ui.label(
@@ -1972,6 +1991,248 @@ fn heikin_ashi(bars: &[OhlcvBar]) -> Vec<(f64, f64, f64, f64)> {
 }
 
 impl AppState {
+
+    fn refresh_parallel(&mut self) {
+        self.status = "Fetching parallel markets from TGJU...".to_string();
+        let rt = self.rt.clone();
+        match rt.block_on(parallel::fetch_all()) {
+            Ok(cache) => {
+                self.status = format!(
+                    "Parallel markets updated {} ({} markets)",
+                    cache.fetched_at,
+                    cache.series.len()
+                );
+                self.parallel_cache = Some(cache);
+            }
+            Err(e) => {
+                self.status = format!("Parallel markets fetch failed: {e}");
+            }
+        }
+    }
+
+    fn parallel_view(&mut self, ui: &mut egui::Ui) {
+        const COLORS: [egui::Color32; 7] = [
+            egui::Color32::from_rgb(41, 98, 255),   // bourse blue
+            egui::Color32::from_rgb(38, 166, 154),  // dollar teal
+            egui::Color32::from_rgb(240, 180, 40),  // gold
+            egui::Color32::from_rgb(255, 140, 0),   // coin orange
+            egui::Color32::from_rgb(126, 87, 194),  // euro purple
+            egui::Color32::from_rgb(200, 160, 60),  // ounce
+            egui::Color32::from_rgb(239, 83, 80),   // bitcoin red
+        ];
+        ui.horizontal(|ui| {
+            ui.heading(rtl::visual("بازارهای موازی — چرخه نقدینگی"));
+            ui.separator();
+            for (label, years) in [
+                ("1Y", 1.0),
+                ("3Y", 3.0),
+                ("5Y", 5.0),
+                ("10Y", 10.0),
+                ("All", 0.0),
+            ] {
+                let selected = (self.parallel_years - years).abs() < 0.01;
+                if ui.selectable_label(selected, label).clicked() {
+                    self.parallel_years = years;
+                }
+            }
+            ui.separator();
+            if ui.button("Refresh data").clicked() {
+                self.refresh_parallel();
+            }
+            if let Some(cache) = &self.parallel_cache {
+                ui.label(format!("data: TGJU, fetched {}", cache.fetched_at));
+            }
+        });
+        let Some(cache) = self.parallel_cache.clone() else {
+            ui.label("No data yet — press Refresh data (needs internet; TGJU).");
+            return;
+        };
+        let years = if self.parallel_years > 0.0 {
+            Some(self.parallel_years)
+        } else {
+            None
+        };
+        let aligned = parallel::align(&cache.series, years);
+        if aligned.dates.len() < 30 {
+            ui.label("Not enough data in this range.");
+            return;
+        }
+        // date-based trailing return helper
+        let trailing = |col: &[Option<f64>], days: i64| -> Option<f64> {
+            let last_date = aligned.dates.last()?;
+            let last = chrono::NaiveDate::parse_from_str(last_date, "%Y/%m/%d").ok()?;
+            let target = (last - chrono::Duration::days(days))
+                .format("%Y/%m/%d")
+                .to_string();
+            let idx = aligned
+                .dates
+                .iter()
+                .rposition(|d| d.as_str() <= target.as_str())?;
+            let now = col.iter().flatten().last().copied()?;
+            let then = col[idx]?;
+            if then > 0.0 {
+                Some((now / then - 1.0) * 100.0)
+            } else {
+                None
+            }
+        };
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.label(rtl::visual(
+                "رشد تجمعی (شروع بازه = ۱۰۰) — هر بازار از کجا به کجا رسیده",
+            ));
+            Plot::new("parallel_normalized")
+                .height(300.0)
+                .legend(egui_plot::Legend::default())
+                .show(ui, |plot_ui| {
+                    for (i, series) in cache.series.iter().enumerate() {
+                        let pts: Vec<[f64; 2]> = parallel::normalized(&aligned.values[i])
+                            .into_iter()
+                            .map(|(x, y)| [x as f64, y])
+                            .collect();
+                        plot_ui.line(
+                            Line::new(PlotPoints::from(pts))
+                                .name(rtl::visual(&series.label))
+                                .color(COLORS[i % COLORS.len()])
+                                .width(1.8),
+                        );
+                    }
+                });
+            ui.separator();
+            ui.label(rtl::visual(
+                "چرخه‌ها: بازده غلتان سه‌ماهه (٪) — موج هر بازار و ترتیب حرکتشان",
+            ));
+            Plot::new("parallel_cycles")
+                .height(240.0)
+                .legend(egui_plot::Legend::default())
+                .show(ui, |plot_ui| {
+                    plot_ui.hline(HLine::new(0.0).color(egui::Color32::GRAY));
+                    for (i, series) in cache.series.iter().enumerate() {
+                        let pts: Vec<[f64; 2]> =
+                            parallel::rolling_return(&aligned.values[i], 66)
+                                .into_iter()
+                                .map(|(x, y)| [x as f64, y])
+                                .collect();
+                        plot_ui.line(
+                            Line::new(PlotPoints::from(pts))
+                                .name(rtl::visual(&series.label))
+                                .color(COLORS[i % COLORS.len()])
+                                .width(1.5),
+                        );
+                    }
+                });
+            ui.separator();
+
+            // ranking by 3-month return for cycle phase
+            let r3: Vec<Option<f64>> = aligned
+                .values
+                .iter()
+                .map(|c| trailing(c, 90))
+                .collect();
+            let mut order: Vec<usize> = (0..cache.series.len()).collect();
+            order.sort_by(|&a, &b| {
+                r3[b]
+                    .unwrap_or(f64::MIN)
+                    .partial_cmp(&r3[a].unwrap_or(f64::MIN))
+                    .unwrap()
+            });
+            let mut rank = vec![0usize; cache.series.len()];
+            for (r, &i) in order.iter().enumerate() {
+                rank[i] = r;
+            }
+            let bourse_i = cache.series.iter().position(|s| s.slug == "bourse");
+            let dollar_i = cache
+                .series
+                .iter()
+                .position(|s| s.slug == "price_dollar_rl");
+
+            egui::Grid::new("parallel_table")
+                .striped(true)
+                .num_columns(10)
+                .show(ui, |ui| {
+                    for h in [
+                        "بازار", "آخرین", "۱ ماه", "۳ ماه", "۶ ماه", "۱ سال", "۳ سال",
+                        "همبستگی با بورس", "همبستگی با دلار", "فاز چرخه",
+                    ] {
+                        ui.strong(rtl::visual(h));
+                    }
+                    ui.end_row();
+                    for (i, series) in cache.series.iter().enumerate() {
+                        let col = &aligned.values[i];
+                        ui.colored_label(COLORS[i % COLORS.len()], rtl::visual(&series.label));
+                        let last = col.iter().flatten().last().copied().unwrap_or(0.0);
+                        ui.label(fmt_num(last));
+                        for days in [30, 90, 180, 365, 1095] {
+                            match trailing(col, days) {
+                                Some(r) => {
+                                    let c = if r >= 0.0 { GREEN } else { RED };
+                                    ui.colored_label(c, format!("{r:+.1}%"));
+                                }
+                                None => {
+                                    ui.label("—");
+                                }
+                            }
+                        }
+                        let corr_b = bourse_i
+                            .and_then(|b| parallel::correlation(col, &aligned.values[b]));
+                        let corr_d = dollar_i
+                            .and_then(|d| parallel::correlation(col, &aligned.values[d]));
+                        ui.label(
+                            corr_b
+                                .map(|c| format!("{c:.2}"))
+                                .unwrap_or_else(|| "—".into()),
+                        );
+                        ui.label(
+                            corr_d
+                                .map(|c| format!("{c:.2}"))
+                                .unwrap_or_else(|| "—".into()),
+                        );
+                        ui.label(rtl::visual(parallel::phase_label(
+                            rank[i],
+                            cache.series.len(),
+                        )));
+                        ui.end_row();
+                    }
+                });
+            ui.separator();
+            // classic liquidity cycle order + current leader
+            let leader = order
+                .first()
+                .map(|&i| cache.series[i].label.clone())
+                .unwrap_or_default();
+            ui.label(rtl::visual(&format!(
+                "ترتیب کلاسیک چرخه: دلار ← طلا/سکه ← بورس ← خودرو ← مسکن | پیشتاز سه ماه اخیر: {leader}"
+            )));
+            if let (Some(b), Some(d)) = (bourse_i, dollar_i) {
+                if let Some((lag, corr)) =
+                    parallel::best_lag(&aligned.values[d], &aligned.values[b], 60)
+                {
+                    ui.label(rtl::visual(&format!(
+                        "وقفه دلار→بورس در این بازه: بهترین همبستگی ({corr:.2}) با {lag} روز معاملاتی تأخیر بورس نسبت به دلار"
+                    )));
+                }
+            }
+            ui.label(rtl::visual(
+                "مسکن و خودرو سری روزانه قابل اعتماد ندارند و عمداً نمایش داده نمی‌شوند. داده TGJU غیررسمی است.",
+            ));
+            let last_dates: Vec<String> = cache
+                .series
+                .iter()
+                .map(|s| {
+                    format!(
+                        "{}: {}",
+                        s.label,
+                        s.points.last().map(|p| p.0.as_str()).unwrap_or("—")
+                    )
+                })
+                .collect();
+            ui.label(rtl::visual(&format!(
+                "آخرین داده هر بازار — {}",
+                last_dates.join(" | ")
+            )));
+        });
+    }
+
     fn price_chart(&mut self, ui: &mut egui::Ui) {
         let tool = self.tool;
         let pending = self.pending;
