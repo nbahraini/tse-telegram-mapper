@@ -56,6 +56,19 @@ enum Tool {
     HLine,
     VLine,
     TrendLine,
+    Ray,
+    InfoLine,
+    Extended,
+    TrendAngle,
+    HRay,
+    Crossline,
+    ParallelChannel,
+    Regression,
+    FlatTopBottom,
+    Disjoint,
+    Schiff,
+    ModifiedSchiff,
+    InsidePitchfork,
     Rectangle,
     Fib,
     Measure,
@@ -94,15 +107,33 @@ struct OrderTicket {
     created: std::time::Instant,
 }
 
+#[derive(PartialEq, Clone, Copy)]
+enum PitchforkKind {
+    Andrews,
+    Schiff,
+    ModifiedSchiff,
+    Inside,
+}
+
 #[derive(Clone)]
 enum Drawn {
     HLine(f64),
     VLine(f64),
     Trend([f64; 2], [f64; 2]),
+    Ray([f64; 2], [f64; 2]),
+    InfoLine([f64; 2], [f64; 2]),
+    Extended([f64; 2], [f64; 2]),
+    TrendAngle([f64; 2], [f64; 2]),
+    HRay([f64; 2]),
+    Crossline([f64; 2]),
+    ParallelChannel([[f64; 2]; 3]),
+    Regression([f64; 2], [f64; 2]),
+    FlatTopBottom([[f64; 2]; 3]),
+    Disjoint([[f64; 2]; 4]),
     Rect([f64; 2], [f64; 2]),
     Fib([f64; 2], [f64; 2]),
     Measure([f64; 2], [f64; 2]),
-    Pitchfork([[f64; 2]; 3]),
+    Pitchfork([[f64; 2]; 3], PitchforkKind),
     Brush(Vec<[f64; 2]>),
     TextNote([f64; 2], String),
     Icon([f64; 2]),
@@ -791,6 +822,92 @@ fn tool_button(
 }
 
 /// Snap a chart point to the nearest bar's OHLC when the magnet is on.
+
+/// Extend segment a->b to plot bounds (left/right as requested).
+fn extend_segment(
+    a: [f64; 2],
+    b: [f64; 2],
+    bounds: egui_plot::PlotBounds,
+    left: bool,
+    right: bool,
+) -> ([f64; 2], [f64; 2]) {
+    let dx = b[0] - a[0];
+    if dx.abs() < 1e-9 {
+        return (a, b);
+    }
+    let slope = (b[1] - a[1]) / dx;
+    let at = |x: f64| [x, a[1] + slope * (x - a[0])];
+    let start = if left { at(bounds.min()[0]) } else { a };
+    let end = if right { at(bounds.max()[0]) } else { b };
+    (start, end)
+}
+
+/// Pitchfork lines (median + parallels) for the four variants.
+fn pitchfork_lines(
+    pts: [[f64; 2]; 3],
+    kind: PitchforkKind,
+    bounds: egui_plot::PlotBounds,
+) -> Vec<([f64; 2], [f64; 2])> {
+    let [p0, p1, p2] = pts;
+    let mid = [(p1[0] + p2[0]) / 2.0, (p1[1] + p2[1]) / 2.0];
+    let origin = match kind {
+        PitchforkKind::Andrews | PitchforkKind::Inside => p0,
+        // Schiff: origin moved halfway toward the pivots' midpoint.
+        PitchforkKind::Schiff => [(p0[0] + mid[0]) / 2.0, (p0[1] + mid[1]) / 2.0],
+        // Modified Schiff: halfway in price only, same bar as origin.
+        PitchforkKind::ModifiedSchiff => [p0[0], (p0[1] + mid[1]) / 2.0],
+    };
+    let dir = [mid[0] - origin[0], mid[1] - origin[1]];
+    let ray = |from: [f64; 2]| {
+        let to = [from[0] + dir[0] * 4.0, from[1] + dir[1] * 4.0];
+        extend_segment(from, to, bounds, false, true)
+    };
+    let mut lines = vec![ray(origin)];
+    match kind {
+        PitchforkKind::Inside => {
+            // Parallels through the quarter points between median and pivots.
+            for p in [p1, p2] {
+                let q = [(mid[0] + p[0]) / 2.0, (mid[1] + p[1]) / 2.0];
+                lines.push(ray(q));
+            }
+        }
+        _ => {
+            lines.push(ray(p1));
+            lines.push(ray(p2));
+        }
+    }
+    lines
+}
+
+/// Least-squares regression over closes in [x1, x2]: (slope, intercept, sigma).
+fn regression_fit(bars: &[OhlcvBar], x1: f64, x2: f64) -> Option<(f64, f64, f64)> {
+    let (lo, hi) = (x1.min(x2).ceil() as i64, x1.max(x2).floor() as i64);
+    let pts: Vec<(f64, f64)> = (lo..=hi)
+        .filter(|i| *i >= 0 && (*i as usize) < bars.len())
+        .map(|i| (i as f64, bars[i as usize].close))
+        .collect();
+    if pts.len() < 3 {
+        return None;
+    }
+    let n = pts.len() as f64;
+    let mx = pts.iter().map(|p| p.0).sum::<f64>() / n;
+    let my = pts.iter().map(|p| p.1).sum::<f64>() / n;
+    let sxx: f64 = pts.iter().map(|p| (p.0 - mx).powi(2)).sum();
+    if sxx <= 0.0 {
+        return None;
+    }
+    let slope = pts.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum::<f64>() / sxx;
+    let intercept = my - slope * mx;
+    let sigma = (pts
+        .iter()
+        .map(|p| (p.1 - (slope * p.0 + intercept)).powi(2))
+        .sum::<f64>()
+        / n)
+        .sqrt();
+    Some((slope, intercept, sigma))
+}
+
+
 fn snap_point(bars: &[OhlcvBar], p: [f64; 2], magnet: bool) -> [f64; 2] {
     if !magnet || bars.is_empty() {
         return p;
@@ -1151,6 +1268,30 @@ impl AppState {
 
 impl eframe::App for AppState {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // TradingView Alt shortcuts for line tools.
+        ctx.input(|i| {
+            if i.modifiers.alt {
+                let tool = if i.key_pressed(egui::Key::T) {
+                    Some(Tool::TrendLine)
+                } else if i.key_pressed(egui::Key::H) {
+                    Some(Tool::HLine)
+                } else if i.key_pressed(egui::Key::J) {
+                    Some(Tool::HRay)
+                } else if i.key_pressed(egui::Key::V) {
+                    Some(Tool::VLine)
+                } else if i.key_pressed(egui::Key::C) {
+                    Some(Tool::Crossline)
+                } else {
+                    None
+                };
+                if let Some(t) = tool {
+                    self.tool = t;
+                    self.pending = None;
+                    self.pending_points.clear();
+                }
+            }
+        });
+
         self.poll_alerts_and_bot(ctx);
         let black_frame = egui::Frame::none()
             .fill(TV_BLACK)
@@ -1285,7 +1426,27 @@ impl eframe::App for AppState {
                                     | Tool::Magic
                                     | Tool::Eraser
                             ))
-                        || (i == 2 && self.tool == Tool::VLine)
+                        || (i == 1
+                            && matches!(
+                                self.tool,
+                                Tool::Ray
+                                    | Tool::InfoLine
+                                    | Tool::Extended
+                                    | Tool::TrendAngle
+                                    | Tool::HLine
+                                    | Tool::HRay
+                                    | Tool::VLine
+                                    | Tool::Crossline
+                                    | Tool::ParallelChannel
+                                    | Tool::Regression
+                                    | Tool::FlatTopBottom
+                                    | Tool::Disjoint
+                                    | Tool::Pitchfork
+                                    | Tool::Schiff
+                                    | Tool::ModifiedSchiff
+                                    | Tool::InsidePitchfork
+                            ))
+                        || (i == 2 && matches!(self.tool, Tool::VLine | Tool::HRay | Tool::Crossline))
                         || (i == 3 && self.tool == Tool::Rectangle);
                     match tool_button(ui, icon, tip, selected, group.is_some()) {
                         RailClick::Main => {
@@ -1341,34 +1502,54 @@ impl eframe::App for AppState {
 
         // Flyout submenu for toolbar groups.
         if let Some((group, y)) = self.flyout {
-            let items: &[(&str, Tool)] = match group {
+            // (section header or "", label, tool, shortcut)
+            let items: &[(&str, &str, Tool, &str)] = match group {
                 "cursor" => &[
-                    ("+  Crosshair", Tool::Crosshair),
-                    ("- -  Horizontal cursor", Tool::HCursor),
-                    ("|  Vertical cursor", Tool::VCursor),
-                    ("•  Dot", Tool::Dot),
-                    ("↖  Arrow", Tool::Cursor),
-                    ("◎  Demonstration", Tool::Demonstration),
-                    ("*  Magic", Tool::Magic),
-                    ("x  Eraser", Tool::Eraser),
+                    ("", "+  Crosshair", Tool::Crosshair, ""),
+                    ("", "- -  Horizontal cursor", Tool::HCursor, ""),
+                    ("", "|  Vertical cursor", Tool::VCursor, ""),
+                    ("", "•  Dot", Tool::Dot, ""),
+                    ("", "↖  Arrow", Tool::Cursor, ""),
+                    ("", "◎  Demonstration", Tool::Demonstration, ""),
+                    ("", "*  Magic", Tool::Magic, ""),
+                    ("", "x  Eraser", Tool::Eraser, ""),
                 ],
                 "trend" => &[
-                    ("Trend line", Tool::TrendLine),
-                    ("Horizontal line", Tool::HLine),
-                    ("Vertical line", Tool::VLine),
+                    ("LINES", "Trendline", Tool::TrendLine, "Alt + T"),
+                    ("", "Ray", Tool::Ray, ""),
+                    ("", "Info line", Tool::InfoLine, ""),
+                    ("", "Extended line", Tool::Extended, ""),
+                    ("", "Trend angle", Tool::TrendAngle, ""),
+                    ("", "Horizontal line", Tool::HLine, "Alt + H"),
+                    ("", "Horizontal ray", Tool::HRay, "Alt + J"),
+                    ("", "Vertical line", Tool::VLine, "Alt + V"),
+                    ("", "Crossline", Tool::Crossline, "Alt + C"),
+                    ("CHANNELS", "Parallel channel", Tool::ParallelChannel, ""),
+                    ("", "Regression trend", Tool::Regression, ""),
+                    ("", "Flat top/bottom", Tool::FlatTopBottom, ""),
+                    ("", "Disjoint channel", Tool::Disjoint, ""),
+                    ("PITCHFORKS", "Pitchfork", Tool::Pitchfork, ""),
+                    ("", "Schiff pitchfork", Tool::Schiff, ""),
+                    ("", "Modified Schiff pitchfork", Tool::ModifiedSchiff, ""),
+                    ("", "Inside pitchfork", Tool::InsidePitchfork, ""),
                 ],
                 "lines" => &[
-                    ("Horizontal line", Tool::HLine),
-                    ("Vertical line", Tool::VLine),
+                    ("", "Horizontal line", Tool::HLine, "Alt + H"),
+                    ("", "Horizontal ray", Tool::HRay, "Alt + J"),
+                    ("", "Vertical line", Tool::VLine, "Alt + V"),
+                    ("", "Crossline", Tool::Crossline, "Alt + C"),
                 ],
                 "shapes" => &[
-                    ("Pitchfork", Tool::Pitchfork),
-                    ("Rectangle", Tool::Rectangle),
+                    ("", "Pitchfork", Tool::Pitchfork, ""),
+                    ("", "Schiff pitchfork", Tool::Schiff, ""),
+                    ("", "Modified Schiff pitchfork", Tool::ModifiedSchiff, ""),
+                    ("", "Inside pitchfork", Tool::InsidePitchfork, ""),
+                    ("", "Rectangle", Tool::Rectangle, ""),
                 ],
                 _ => &[],
             };
             egui::Area::new(egui::Id::new("tool_flyout"))
-                .fixed_pos(egui::pos2(58.0, y))
+                .fixed_pos(egui::pos2(58.0, y.min(40.0)))
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
                     egui::Frame::none()
@@ -1376,28 +1557,51 @@ impl eframe::App for AppState {
                         .rounding(6.0)
                         .inner_margin(6.0)
                         .show(ui, |ui| {
-                            ui.set_min_width(if group == "cursor" { 250.0 } else { 170.0 });
-                            for (label, tool) in items {
-                                if ui
-                                    .selectable_label(self.tool == *tool, *label)
-                                    .clicked()
-                                {
-                                    self.tool = *tool;
-                                    self.pending = None;
-                                    self.pending_points.clear();
-                                    self.flyout = None;
-                                }
-                            }
-                            if group == "cursor" {
-                                ui.separator();
-                                ui.horizontal(|ui| {
-                                    ui.label("Values tooltip");
-                                    let label = if self.values_tooltip { "On" } else { "Off" };
-                                    if ui.selectable_label(self.values_tooltip, label).clicked() {
-                                        self.values_tooltip = !self.values_tooltip;
+                            ui.set_min_width(if group == "trend" { 300.0 } else { 250.0 });
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
+                            egui::ScrollArea::vertical()
+                                .max_height(920.0)
+                                .show(ui, |ui| {
+                                    for (section, label, tool, shortcut) in items {
+                                        if !section.is_empty() {
+                                            ui.add_space(4.0);
+                                            ui.label(
+                                                egui::RichText::new(*section)
+                                                    .small()
+                                                    .color(egui::Color32::from_rgb(150, 150, 150)),
+                                            );
+                                        }
+                                        let resp = ui.selectable_label(
+                                            self.tool == *tool,
+                                            if shortcut.is_empty() {
+                                                label.to_string()
+                                            } else {
+                                                format!("{label}    {shortcut}")
+                                            },
+                                        );
+                                        if resp.clicked() {
+                                            self.tool = *tool;
+                                            self.pending = None;
+                                            self.pending_points.clear();
+                                            self.flyout = None;
+                                        }
+                                    }
+                                    if group == "cursor" {
+                                        ui.separator();
+                                        ui.horizontal(|ui| {
+                                            ui.label("Values tooltip");
+                                            let label =
+                                                if self.values_tooltip { "On" } else { "Off" };
+                                            if ui
+                                                .selectable_label(self.values_tooltip, label)
+                                                .clicked()
+                                            {
+                                                self.values_tooltip = !self.values_tooltip;
+                                            }
+                                        });
                                     }
                                 });
-                            }
                         });
                 });
         }
@@ -2501,6 +2705,135 @@ impl AppState {
                                     .width(1.2),
                             );
                         }
+                        Drawn::Ray(a, b) => {
+                            let (p, q) = extend_segment(*a, *b, plot_ui.plot_bounds(), false, true);
+                            plot_ui.line(Line::new(PlotPoints::from(vec![p, q])).color(DRAW_COLOR).width(1.2));
+                        }
+                        Drawn::Extended(a, b) => {
+                            let (p, q) = extend_segment(*a, *b, plot_ui.plot_bounds(), true, true);
+                            plot_ui.line(Line::new(PlotPoints::from(vec![p, q])).color(DRAW_COLOR).width(1.2));
+                        }
+                        Drawn::InfoLine(a, b) | Drawn::TrendAngle(a, b) => {
+                            plot_ui.line(
+                                Line::new(PlotPoints::from(vec![*a, *b]))
+                                    .color(DRAW_COLOR)
+                                    .width(1.2),
+                            );
+                            let bounds = plot_ui.plot_bounds();
+                            let x_span = (bounds.max()[0] - bounds.min()[0]).abs().max(1.0);
+                            let y_span = (bounds.max()[1] - bounds.min()[1]).abs().max(1.0);
+                            let angle = ((b[1] - a[1]) / y_span)
+                                .atan2((b[0] - a[0]) / x_span)
+                                .to_degrees();
+                            let pct = if a[1] != 0.0 { (b[1] - a[1]) / a[1] * 100.0 } else { 0.0 };
+                            let bars_n = (b[0] - a[0]).abs().round() as i64;
+                            let label = if matches!(d, Drawn::InfoLine(_, _)) {
+                                format!(
+                                    "{} bars · {:+.0} ({:+.2}%) · {:.1}°",
+                                    bars_n,
+                                    b[1] - a[1],
+                                    pct,
+                                    angle
+                                )
+                            } else {
+                                // horizontal reference + angle
+                                plot_ui.line(
+                                    Line::new(PlotPoints::from(vec![*a, [b[0], a[1]]]))
+                                        .color(egui::Color32::GRAY)
+                                        .width(1.0),
+                                );
+                                format!("{:.1}°", angle)
+                            };
+                            plot_ui.text(Text::new(
+                                PlotPoint::new(b[0], b[1]),
+                                egui::RichText::new(label).color(DRAW_COLOR),
+                            ));
+                        }
+                        Drawn::HRay(at) => {
+                            let bounds = plot_ui.plot_bounds();
+                            plot_ui.line(
+                                Line::new(PlotPoints::from(vec![
+                                    *at,
+                                    [bounds.max()[0], at[1]],
+                                ]))
+                                .color(DRAW_COLOR)
+                                .width(1.2),
+                            );
+                        }
+                        Drawn::Crossline(at) => {
+                            plot_ui.hline(HLine::new(at[1]).color(DRAW_COLOR).width(1.2));
+                            plot_ui.vline(egui_plot::VLine::new(at[0]).color(DRAW_COLOR).width(1.2));
+                        }
+                        Drawn::ParallelChannel(pts) => {
+                            let [a, b, c] = *pts;
+                            let offset = [c[0] - a[0], c[1] - a[1]];
+                            let d2 = [b[0] + offset[0], b[1] + offset[1]];
+                            let bounds = plot_ui.plot_bounds();
+                            for (p, q) in [(a, b), (c, d2)] {
+                                let (p, q) = extend_segment(p, q, bounds, false, true);
+                                plot_ui.line(
+                                    Line::new(PlotPoints::from(vec![p, q]))
+                                        .color(egui::Color32::from_rgb(90, 170, 250))
+                                        .width(1.2),
+                                );
+                            }
+                            let mid_a = [(a[0] + c[0]) / 2.0, (a[1] + c[1]) / 2.0];
+                            let mid_b = [(b[0] + d2[0]) / 2.0, (b[1] + d2[1]) / 2.0];
+                            let (p, q) = extend_segment(mid_a, mid_b, bounds, false, true);
+                            plot_ui.line(
+                                Line::new(PlotPoints::from(vec![p, q]))
+                                    .color(egui::Color32::from_rgba_unmultiplied(90, 170, 250, 140))
+                                    .width(1.0),
+                            );
+                        }
+                        Drawn::Regression(a, b) => {
+                            if let Some((slope, intercept, sigma)) =
+                                regression_fit(bars, a[0], b[0])
+                            {
+                                let (x1, x2) = (a[0].min(b[0]), a[0].max(b[0]));
+                                for (k, width) in [(-2.0, 1.2), (0.0, 1.4), (2.0, 1.2)] {
+                                    let y = |x: f64| slope * x + intercept + k * sigma;
+                                    plot_ui.line(
+                                        Line::new(PlotPoints::from(vec![
+                                            [x1, y(x1)],
+                                            [x2, y(x2)],
+                                        ]))
+                                        .color(egui::Color32::from_rgb(120, 200, 160))
+                                        .width(width),
+                                    );
+                                }
+                            }
+                        }
+                        Drawn::FlatTopBottom(pts) => {
+                            let [a, b, c] = *pts;
+                            let bounds = plot_ui.plot_bounds();
+                            let (p, q) = extend_segment(a, b, bounds, false, true);
+                            plot_ui.line(
+                                Line::new(PlotPoints::from(vec![p, q]))
+                                    .color(egui::Color32::from_rgb(90, 170, 250))
+                                    .width(1.2),
+                            );
+                            plot_ui.line(
+                                Line::new(PlotPoints::from(vec![
+                                    [a[0], c[1]],
+                                    [bounds.max()[0], c[1]],
+                                ]))
+                                .color(egui::Color32::from_rgb(90, 170, 250))
+                                .width(1.2),
+                            );
+                        }
+                        Drawn::Disjoint(pts) => {
+                            let [a, b, c, d2] = *pts;
+                            let bounds = plot_ui.plot_bounds();
+                            for (p, q) in [(a, b), (c, d2)] {
+                                let (p, q) = extend_segment(p, q, bounds, false, true);
+                                plot_ui.line(
+                                    Line::new(PlotPoints::from(vec![p, q]))
+                                        .color(egui::Color32::from_rgb(90, 170, 250))
+                                        .width(1.2),
+                                );
+                            }
+                        }
                         Drawn::Rect(a, b) => {
                             let pts = vec![
                                 [a[0], a[1]],
@@ -2526,20 +2859,17 @@ impl AppState {
                                 ));
                             }
                         }
-                        Drawn::Pitchfork(pts) => {
-                            let [a, b, c] = *pts;
-                            let mid = [(b[0] + c[0]) / 2.0, (b[1] + c[1]) / 2.0];
-                            let dir = [mid[0] - a[0], mid[1] - a[1]];
-                            for from in [a, b, c] {
-                                let to = [from[0] + dir[0] * 2.0, from[1] + dir[1] * 2.0];
+                        Drawn::Pitchfork(pts, kind) => {
+                            let bounds = plot_ui.plot_bounds();
+                            for (p, q) in pitchfork_lines(*pts, *kind, bounds) {
                                 plot_ui.line(
-                                    Line::new(PlotPoints::from(vec![from, to]))
+                                    Line::new(PlotPoints::from(vec![p, q]))
                                         .color(egui::Color32::from_rgb(170, 120, 230))
                                         .width(1.2),
                                 );
                             }
                             plot_ui.line(
-                                Line::new(PlotPoints::from(vec![b, c]))
+                                Line::new(PlotPoints::from(vec![pts[1], pts[2]]))
                                     .color(egui::Color32::from_rgb(170, 120, 230)),
                             );
                         }
@@ -2632,7 +2962,15 @@ impl AppState {
                                 ));
                             }
                         }
-                        Tool::TrendLine | Tool::Rectangle | Tool::Fib | Tool::Measure => {
+                        Tool::TrendLine
+                        | Tool::Ray
+                        | Tool::InfoLine
+                        | Tool::Extended
+                        | Tool::TrendAngle
+                        | Tool::Rectangle
+                        | Tool::Fib
+                        | Tool::Measure
+                        | Tool::Regression => {
                             if let Some(start) = pending {
                                 plot_ui.line(
                                     Line::new(PlotPoints::from(vec![start, snapped]))
@@ -2640,7 +2978,13 @@ impl AppState {
                                 );
                             }
                         }
-                        Tool::Pitchfork => {
+                        Tool::Pitchfork
+                        | Tool::Schiff
+                        | Tool::ModifiedSchiff
+                        | Tool::InsidePitchfork
+                        | Tool::ParallelChannel
+                        | Tool::FlatTopBottom
+                        | Tool::Disjoint => {
                             let mut pts = pending_points.clone();
                             pts.push(snapped);
                             if pts.len() > 1 {
@@ -2724,14 +3068,31 @@ impl AppState {
                                         Tool::HLine => {
                                             action = Some(DrawAction::AddHLine(snapped[1]))
                                         }
+                                        Tool::HRay => {
+                                            action = Some(DrawAction::Click(snapped))
+                                        }
+                                        Tool::Crossline => {
+                                            action = Some(DrawAction::Click(snapped))
+                                        }
                                         Tool::VLine => {
                                             action = Some(DrawAction::AddVLine(snapped[0]))
                                         }
                                         Tool::TrendLine
+                                        | Tool::Ray
+                                        | Tool::InfoLine
+                                        | Tool::Extended
+                                        | Tool::TrendAngle
                                         | Tool::Rectangle
                                         | Tool::Fib
                                         | Tool::Measure
-                                        | Tool::Pitchfork => {
+                                        | Tool::Regression
+                                        | Tool::ParallelChannel
+                                        | Tool::FlatTopBottom
+                                        | Tool::Disjoint
+                                        | Tool::Pitchfork
+                                        | Tool::Schiff
+                                        | Tool::ModifiedSchiff
+                                        | Tool::InsidePitchfork => {
                                             action = Some(DrawAction::Click(snapped))
                                         }
                                         Tool::Text => {
@@ -2853,7 +3214,15 @@ impl AppState {
                         | Drawn::Rect(a, b)
                         | Drawn::Fib(a, b)
                         | Drawn::Measure(a, b) => vec![*a, *b],
-                        Drawn::Pitchfork(pts) => pts.to_vec(),
+                        Drawn::Pitchfork(pts, _) => pts.to_vec(),
+                        Drawn::Ray(a, b)
+                        | Drawn::InfoLine(a, b)
+                        | Drawn::Extended(a, b)
+                        | Drawn::TrendAngle(a, b)
+                        | Drawn::Regression(a, b) => vec![*a, *b],
+                        Drawn::HRay(at) | Drawn::Crossline(at) => vec![*at],
+                        Drawn::ParallelChannel(pts) | Drawn::FlatTopBottom(pts) => pts.to_vec(),
+                        Drawn::Disjoint(pts) => pts.to_vec(),
                         Drawn::Brush(pts) => pts.clone(),
                         Drawn::TextNote(at, _) => vec![*at],
                         Drawn::Icon(at) => vec![*at],
@@ -2877,15 +3246,52 @@ impl AppState {
                 self.zoom_bounds = Some((a, b));
             }
             Some(DrawAction::Click(p)) => {
-                if tool == Tool::Pitchfork {
+                let multi: Option<usize> = match tool {
+                    Tool::Pitchfork
+                    | Tool::Schiff
+                    | Tool::ModifiedSchiff
+                    | Tool::InsidePitchfork
+                    | Tool::ParallelChannel
+                    | Tool::FlatTopBottom => Some(3),
+                    Tool::Disjoint => Some(4),
+                    _ => None,
+                };
+                if tool == Tool::HRay {
+                    self.drawings.push(Drawn::HRay(p));
+                } else if tool == Tool::Crossline {
+                    self.drawings.push(Drawn::Crossline(p));
+                } else if let Some(needed) = multi {
                     self.pending_points.push(p);
-                    if self.pending_points.len() == 3 {
-                        let pts = [
-                            self.pending_points[0],
-                            self.pending_points[1],
-                            self.pending_points[2],
-                        ];
-                        self.drawings.push(Drawn::Pitchfork(pts));
+                    if self.pending_points.len() >= needed {
+                        let pts = self.pending_points.clone();
+                        let drawn = match tool {
+                            Tool::ParallelChannel => {
+                                Drawn::ParallelChannel([pts[0], pts[1], pts[2]])
+                            }
+                            Tool::FlatTopBottom => {
+                                Drawn::FlatTopBottom([pts[0], pts[1], pts[2]])
+                            }
+                            Tool::Disjoint => {
+                                Drawn::Disjoint([pts[0], pts[1], pts[2], pts[3]])
+                            }
+                            Tool::Schiff => Drawn::Pitchfork(
+                                [pts[0], pts[1], pts[2]],
+                                PitchforkKind::Schiff,
+                            ),
+                            Tool::ModifiedSchiff => Drawn::Pitchfork(
+                                [pts[0], pts[1], pts[2]],
+                                PitchforkKind::ModifiedSchiff,
+                            ),
+                            Tool::InsidePitchfork => Drawn::Pitchfork(
+                                [pts[0], pts[1], pts[2]],
+                                PitchforkKind::Inside,
+                            ),
+                            _ => Drawn::Pitchfork(
+                                [pts[0], pts[1], pts[2]],
+                                PitchforkKind::Andrews,
+                            ),
+                        };
+                        self.drawings.push(drawn);
                         self.pending_points.clear();
                     }
                 } else {
@@ -2893,10 +3299,14 @@ impl AppState {
                         None => self.pending = Some(p),
                         Some(start) => {
                             let drawn = match tool {
-                                Tool::TrendLine => Drawn::Trend(start, p),
+                                Tool::Ray => Drawn::Ray(start, p),
+                                Tool::InfoLine => Drawn::InfoLine(start, p),
+                                Tool::Extended => Drawn::Extended(start, p),
+                                Tool::TrendAngle => Drawn::TrendAngle(start, p),
                                 Tool::Rectangle => Drawn::Rect(start, p),
                                 Tool::Fib => Drawn::Fib(start, p),
                                 Tool::Measure => Drawn::Measure(start, p),
+                                Tool::Regression => Drawn::Regression(start, p),
                                 _ => Drawn::Trend(start, p),
                             };
                             self.drawings.push(drawn);
@@ -3544,6 +3954,37 @@ mod axis_scaling_tests {
         // Span clamped to the 5-bar minimum, anchored at the right edge.
         assert!((scaled.max()[0] - scaled.min()[0] - 5.0).abs() < 1e-9);
         assert!((scaled.max()[0] - 200.0).abs() < 1e-9);
+    }
+
+
+    #[test]
+    fn regression_and_pitchfork_math() {
+        let bars: Vec<OhlcvBar> = (0..50)
+            .map(|i| OhlcvBar {
+                date: String::new(),
+                open: 100.0 + i as f64,
+                high: 101.0 + i as f64,
+                low: 99.0 + i as f64,
+                close: 100.0 + i as f64,
+                volume: 0.0,
+            })
+            .collect();
+        let (slope, intercept, sigma) = regression_fit(&bars, 0.0, 49.0).unwrap();
+        assert!((slope - 1.0).abs() < 1e-9);
+        assert!((intercept - 100.0).abs() < 1e-9);
+        assert!(sigma < 1e-9);
+        let bounds = egui_plot::PlotBounds::from_min_max([0.0, 0.0], [100.0, 200.0]);
+        let lines = pitchfork_lines(
+            [[0.0, 50.0], [10.0, 80.0], [10.0, 20.0]],
+            PitchforkKind::Andrews,
+            bounds,
+        );
+        assert_eq!(lines.len(), 3);
+        // median ends at right bound, price stays 50 (midpoint price = 50)
+        assert!((lines[0].1[1] - 50.0).abs() < 1e-9);
+        let (p, q) = extend_segment([10.0, 10.0], [20.0, 20.0], bounds, true, true);
+        assert_eq!(p, [0.0, 0.0]);
+        assert_eq!(q[0], 100.0);
     }
 
     #[test]
