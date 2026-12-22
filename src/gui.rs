@@ -831,15 +831,18 @@ fn tool_button(
     };
     draw_tool_icon(painter, center, icon, color);
     if has_flyout {
-        let a = egui::pos2(rect.max.x - 3.0, rect.center().y);
-        let st = egui::Stroke::new(1.4, egui::Color32::from_rgb(170, 170, 170));
-        painter.line_segment([egui::pos2(a.x - 3.0, a.y - 4.0), a], st);
-        painter.line_segment([a, egui::pos2(a.x - 3.0, a.y + 4.0)], st);
+        let a = egui::pos2(rect.max.x - 2.0, rect.center().y);
+        let st = egui::Stroke::new(2.0, egui::Color32::from_rgb(210, 210, 210));
+        painter.line_segment([egui::pos2(a.x - 5.0, a.y - 6.0), a], st);
+        painter.line_segment([a, egui::pos2(a.x - 5.0, a.y + 6.0)], st);
+    }
+    if has_flyout && resp.secondary_clicked() {
+        return RailClick::Arrow;
     }
     if resp.clicked() {
         if has_flyout {
             if let Some(pos) = resp.interact_pointer_pos() {
-                if pos.x > rect.min.x + 40.0 {
+                if pos.x > rect.min.x + 33.0 {
                     return RailClick::Arrow;
                 }
             }
