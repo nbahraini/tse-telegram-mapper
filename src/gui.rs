@@ -121,7 +121,7 @@ struct OrderTicket {
     created: std::time::Instant,
 }
 
-#[derive(PartialEq, Clone, Copy)]
+#[derive(PartialEq, Clone, Copy, serde::Serialize, serde::Deserialize)]
 enum PitchforkKind {
     Andrews,
     Schiff,
@@ -129,7 +129,7 @@ enum PitchforkKind {
     Inside,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 enum Drawn {
     HLine(f64),
     VLine(f64),
@@ -257,6 +257,7 @@ pub struct AppState {
     ticket_price: String,
     // Parallel markets view
     values_tooltip: bool,
+    drawings_snapshot: String,
     show_parallel: bool,
     parallel_cache: Option<ParallelCache>,
     parallel_years: f64,
@@ -338,6 +339,7 @@ impl Default for AppState {
             ticket_qty: String::new(),
             ticket_price: String::new(),
             values_tooltip: true,
+            drawings_snapshot: String::new(),
             show_parallel: false,
             parallel_cache: ParallelCache::load(),
             parallel_years: 5.0,
@@ -939,6 +941,96 @@ fn regression_fit(bars: &[OhlcvBar], x1: f64, x2: f64) -> Option<(f64, f64, f64)
 }
 
 
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedDrawings {
+    /// Date of the last bar when saved + its index, so drawings can be
+    /// re-anchored when the 200-bar window slides forward.
+    anchor_date: String,
+    anchor_index: f64,
+    drawings: Vec<Drawn>,
+}
+
+fn drawings_path() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("TSE_DRAWINGS_FILE") {
+        return std::path::PathBuf::from(p);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            return dir.join("drawings.json");
+        }
+    }
+    std::path::PathBuf::from("drawings.json")
+}
+
+fn load_all_drawings() -> std::collections::BTreeMap<String, SavedDrawings> {
+    std::fs::read_to_string(drawings_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn shift_drawings(drawings: &mut [Drawn], dx: f64) {
+    if dx == 0.0 {
+        return;
+    }
+    fn shift_pt(p: &mut [f64; 2], dx: f64) {
+        p[0] += dx;
+    }
+    for d in drawings {
+        match d {
+            Drawn::HLine(_) | Drawn::HRay(_) => {}
+            Drawn::VLine(x) => *x += dx,
+            Drawn::Trend(a, b)
+            | Drawn::Ray(a, b)
+            | Drawn::InfoLine(a, b)
+            | Drawn::Extended(a, b)
+            | Drawn::TrendAngle(a, b)
+            | Drawn::Rect(a, b)
+            | Drawn::Fib(a, b)
+            | Drawn::Measure(a, b)
+            | Drawn::Regression(a, b)
+            | Drawn::FibTimeZone(a, b)
+            | Drawn::SpeedFan(a, b)
+            | Drawn::FibCircles(a, b)
+            | Drawn::FibSpiral(a, b)
+            | Drawn::SpeedArcs(a, b)
+            | Drawn::GannBox(a, b)
+            | Drawn::GannSquareFixed(a, b)
+            | Drawn::GannSquare(a, b)
+            | Drawn::GannFan(a, b) => {
+                shift_pt(a, dx);
+                shift_pt(b, dx);
+            }
+            Drawn::Crossline(at) | Drawn::Icon(at) => shift_pt(at, dx),
+            Drawn::TextNote(at, _) => shift_pt(at, dx),
+            Drawn::Pitchfork(pts, _)
+            | Drawn::ParallelChannel(pts)
+            | Drawn::FlatTopBottom(pts)
+            | Drawn::FibExt(pts)
+            | Drawn::FibChannel(pts)
+            | Drawn::TrendFibTime(pts)
+            | Drawn::FibWedge(pts)
+            | Drawn::Pitchfan(pts) => {
+                for p in pts {
+                    shift_pt(p, dx);
+                }
+            }
+            Drawn::Disjoint(pts) => {
+                for p in pts {
+                    shift_pt(p, dx);
+                }
+            }
+            Drawn::Brush(pts) => {
+                for p in pts {
+                    shift_pt(p, dx);
+                }
+            }
+        }
+    }
+}
+
+
 fn snap_point(bars: &[OhlcvBar], p: [f64; 2], magnet: bool) -> [f64; 2] {
     if !magnet || bars.is_empty() {
         return p;
@@ -1299,6 +1391,29 @@ impl AppState {
 
 impl eframe::App for AppState {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Persist drawings per symbol whenever they change.
+        if !self.current_symbol.is_empty() && !self.dates.is_empty() {
+            let snapshot = serde_json::to_string(&self.drawings).unwrap_or_default();
+            if snapshot != self.drawings_snapshot {
+                self.drawings_snapshot = snapshot;
+                let mut all = load_all_drawings();
+                if self.drawings.is_empty() {
+                    all.remove(&self.current_symbol);
+                } else {
+                    all.insert(
+                        self.current_symbol.clone(),
+                        SavedDrawings {
+                            anchor_date: self.dates.last().cloned().unwrap_or_default(),
+                            anchor_index: (self.dates.len() - 1) as f64,
+                            drawings: self.drawings.clone(),
+                        },
+                    );
+                }
+                if let Ok(text) = serde_json::to_string(&all) {
+                    let _ = std::fs::write(drawings_path(), text);
+                }
+            }
+        }
         // TradingView Alt shortcuts for line tools.
         ctx.input(|i| {
             if i.modifiers.alt {
@@ -4227,6 +4342,7 @@ impl AppState {
         self.status = format!("Loading {}...", symbol);
         self.current_symbol = symbol.clone();
         self.drawings.clear();
+        self.drawings_snapshot.clear();
         self.pending = None;
         self.bt_result = None;
         let rt = self.rt.clone();
@@ -4246,6 +4362,19 @@ impl AppState {
                 self.dates = hist.iter().map(|b| b.date.clone()).collect();
                 self.prices = hist.iter().map(|b| b.close).collect();
                 self.bars = hist;
+                // Restore this symbol's saved drawings, re-anchored by date.
+                if let Some(saved) = load_all_drawings().remove(&symbol) {
+                    let dx = self
+                        .dates
+                        .iter()
+                        .position(|d| d == &saved.anchor_date)
+                        .map(|pos| pos as f64 - saved.anchor_index)
+                        .unwrap_or(0.0);
+                    self.drawings = saved.drawings;
+                    shift_drawings(&mut self.drawings, dx);
+                }
+                self.drawings_snapshot =
+                    serde_json::to_string(&self.drawings).unwrap_or_default();
                 self.rsi = calculate_rsi(&self.prices, 14);
                 self.status = format!("Loaded {} — {} bars", symbol, self.prices.len());
             }
@@ -4408,6 +4537,34 @@ mod axis_scaling_tests {
         let (p, q) = extend_segment([10.0, 10.0], [20.0, 20.0], bounds, true, true);
         assert_eq!(p, [0.0, 0.0]);
         assert_eq!(q[0], 100.0);
+    }
+
+
+    #[test]
+    fn drawings_persist_roundtrip_and_shift() {
+        let mut drawings = vec![
+            Drawn::Trend([10.0, 100.0], [20.0, 120.0]),
+            Drawn::Pitchfork(
+                [[0.0, 50.0], [10.0, 80.0], [10.0, 20.0]],
+                PitchforkKind::Schiff,
+            ),
+            Drawn::HLine(99.0),
+        ];
+        let text = serde_json::to_string(&drawings).unwrap();
+        let back: Vec<Drawn> = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.len(), 3);
+        shift_drawings(&mut drawings, -5.0);
+        match &drawings[0] {
+            Drawn::Trend(a, b) => {
+                assert_eq!(a[0], 5.0);
+                assert_eq!(b[0], 15.0);
+            }
+            _ => panic!("trend expected"),
+        }
+        match &drawings[2] {
+            Drawn::HLine(y) => assert_eq!(*y, 99.0),
+            _ => panic!("hline expected"),
+        }
     }
 
     #[test]

@@ -42,6 +42,7 @@ cargo build --release
 - Click any symbol in the sidebar to load its chart
 - Price line chart + RSI(14) chart with 30/70 levels
 - TradingView-style scaling: wheel over the chart or date axis scales time, wheel over the price axis scales price; drag an axis to scale it, double-click an axis to reset it. Indicator panes share the time axis.
+- Drawings persist per symbol in `drawings.json` beside the app (date-anchored, restored on reopen; trash/eraser updates the file)
 - Fibonacci/Gann menu: Fib retracement (Alt+F), trend-based extension, fib channel, fib time zone, speed resistance fan, trend-based fib time, fib circles, fib spiral, speed resistance arcs, fib wedge, pitchfan; Gann box, Gann square fixed, Gann square, Gann fan
 - Lines/Channels/Pitchforks menu: Trendline (Alt+T), Ray, Info line, Extended, Trend angle, Horizontal line (Alt+H), Horizontal ray (Alt+J), Vertical line (Alt+V), Crossline (Alt+C); Parallel channel (3 clicks), Regression trend (±2σ least squares), Flat top/bottom, Disjoint channel (4 clicks); Pitchfork, Schiff, Modified Schiff, Inside pitchfork
 - TradingView-style cursors menu: Crosshair, Horizontal/Vertical cursor, Dot, Arrow, Demonstration (highlight circle), Magic (spotlight), Eraser (click a drawing to delete it), values-tooltip toggle (date + OHLC at pointer)
