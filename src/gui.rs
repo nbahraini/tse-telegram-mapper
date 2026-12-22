@@ -73,6 +73,20 @@ enum Tool {
     Fib,
     Measure,
     Pitchfork,
+    FibExt,
+    FibChannel,
+    FibTimeZone,
+    SpeedFan,
+    TrendFibTime,
+    FibCircles,
+    FibSpiral,
+    SpeedArcs,
+    FibWedge,
+    Pitchfan,
+    GannBox,
+    GannSquareFixed,
+    GannSquare,
+    GannFan,
     Brush,
     Text,
     Icon,
@@ -134,6 +148,20 @@ enum Drawn {
     Fib([f64; 2], [f64; 2]),
     Measure([f64; 2], [f64; 2]),
     Pitchfork([[f64; 2]; 3], PitchforkKind),
+    FibExt([[f64; 2]; 3]),
+    FibChannel([[f64; 2]; 3]),
+    FibTimeZone([f64; 2], [f64; 2]),
+    SpeedFan([f64; 2], [f64; 2]),
+    TrendFibTime([[f64; 2]; 3]),
+    FibCircles([f64; 2], [f64; 2]),
+    FibSpiral([f64; 2], [f64; 2]),
+    SpeedArcs([f64; 2], [f64; 2]),
+    FibWedge([[f64; 2]; 3]),
+    Pitchfan([[f64; 2]; 3]),
+    GannBox([f64; 2], [f64; 2]),
+    GannSquareFixed([f64; 2], [f64; 2]),
+    GannSquare([f64; 2], [f64; 2]),
+    GannFan([f64; 2], [f64; 2]),
     Brush(Vec<[f64; 2]>),
     TextNote([f64; 2], String),
     Icon([f64; 2]),
@@ -1281,6 +1309,8 @@ impl eframe::App for AppState {
                     Some(Tool::VLine)
                 } else if i.key_pressed(egui::Key::C) {
                     Some(Tool::Crossline)
+                } else if i.key_pressed(egui::Key::F) {
+                    Some(Tool::Fib)
                 } else {
                     None
                 };
@@ -1402,7 +1432,7 @@ impl eframe::App for AppState {
                     ("trend", "Trend line", Tool::TrendLine, Some("trend")),
                     ("hlines", "Horizontal / Vertical line", Tool::HLine, Some("lines")),
                     ("pitchfork", "Pitchfork / Rectangle", Tool::Pitchfork, Some("shapes")),
-                    ("fib", "Fibonacci retracement", Tool::Fib, None),
+                    ("fib", "Fibonacci / Gann", Tool::Fib, Some("fib")),
                     ("brush", "Brush (freehand)", Tool::Brush, None),
                     ("text", "Text", Tool::Text, None),
                     ("smiley", "Icon marker", Tool::Icon, None),
@@ -1447,6 +1477,24 @@ impl eframe::App for AppState {
                                     | Tool::InsidePitchfork
                             ))
                         || (i == 2 && matches!(self.tool, Tool::VLine | Tool::HRay | Tool::Crossline))
+                        || (i == 4
+                            && matches!(
+                                self.tool,
+                                Tool::FibExt
+                                    | Tool::FibChannel
+                                    | Tool::FibTimeZone
+                                    | Tool::SpeedFan
+                                    | Tool::TrendFibTime
+                                    | Tool::FibCircles
+                                    | Tool::FibSpiral
+                                    | Tool::SpeedArcs
+                                    | Tool::FibWedge
+                                    | Tool::Pitchfan
+                                    | Tool::GannBox
+                                    | Tool::GannSquareFixed
+                                    | Tool::GannSquare
+                                    | Tool::GannFan
+                            ))
                         || (i == 3 && self.tool == Tool::Rectangle);
                     match tool_button(ui, icon, tip, selected, group.is_some()) {
                         RailClick::Main => {
@@ -1533,6 +1581,23 @@ impl eframe::App for AppState {
                     ("", "Modified Schiff pitchfork", Tool::ModifiedSchiff, ""),
                     ("", "Inside pitchfork", Tool::InsidePitchfork, ""),
                 ],
+                "fib" => &[
+                    ("FIBONACCI", "Fib retracement", Tool::Fib, "Alt + F"),
+                    ("", "Trend-based fib extension", Tool::FibExt, ""),
+                    ("", "Fib channel", Tool::FibChannel, ""),
+                    ("", "Fib time zone", Tool::FibTimeZone, ""),
+                    ("", "Fib speed resistance fan", Tool::SpeedFan, ""),
+                    ("", "Trend-based fib time", Tool::TrendFibTime, ""),
+                    ("", "Fib circles", Tool::FibCircles, ""),
+                    ("", "Fib spiral", Tool::FibSpiral, ""),
+                    ("", "Fib speed resistance arcs", Tool::SpeedArcs, ""),
+                    ("", "Fib wedge", Tool::FibWedge, ""),
+                    ("", "Pitchfan", Tool::Pitchfan, ""),
+                    ("GANN", "Gann box", Tool::GannBox, ""),
+                    ("", "Gann square fixed", Tool::GannSquareFixed, ""),
+                    ("", "Gann square", Tool::GannSquare, ""),
+                    ("", "Gann fan", Tool::GannFan, ""),
+                ],
                 "lines" => &[
                     ("", "Horizontal line", Tool::HLine, "Alt + H"),
                     ("", "Horizontal ray", Tool::HRay, "Alt + J"),
@@ -1557,7 +1622,10 @@ impl eframe::App for AppState {
                         .rounding(6.0)
                         .inner_margin(6.0)
                         .show(ui, |ui| {
-                            ui.set_min_width(if group == "trend" { 300.0 } else { 250.0 });
+                            ui.set_min_width(if group == "trend" || group == "fib" { 320.0 } else { 250.0 });
+                            if group == "trend" || group == "fib" {
+                                ui.set_min_height(560.0);
+                            }
                             ui.spacing_mut().item_spacing.y = 1.0;
                             ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
                             egui::ScrollArea::vertical()
@@ -2873,6 +2941,293 @@ impl AppState {
                                     .color(egui::Color32::from_rgb(170, 120, 230)),
                             );
                         }
+                        Drawn::FibExt(pts) => {
+                            let [a, b, c] = *pts;
+                            let bounds = plot_ui.plot_bounds();
+                            plot_ui.line(
+                                Line::new(PlotPoints::from(vec![a, b, c]))
+                                    .color(egui::Color32::from_rgb(80, 190, 200)),
+                            );
+                            for r in [0.0, 0.382, 0.5, 0.618, 0.786, 1.0, 1.272, 1.414, 1.618, 2.0, 2.618] {
+                                let y = c[1] + (b[1] - a[1]) * r;
+                                plot_ui.line(
+                                    Line::new(PlotPoints::from(vec![
+                                        [c[0], y],
+                                        [bounds.max()[0], y],
+                                    ]))
+                                    .color(egui::Color32::from_rgb(80, 190, 200)),
+                                );
+                                plot_ui.text(Text::new(
+                                    PlotPoint::new(c[0], y),
+                                    egui::RichText::new(format!("{:.3}  {:.0}", r, y))
+                                        .color(egui::Color32::from_rgb(80, 190, 200)),
+                                ));
+                            }
+                        }
+                        Drawn::FibChannel(pts) => {
+                            let [a, b, c] = *pts;
+                            let bounds = plot_ui.plot_bounds();
+                            for r in [0.0, 0.236, 0.382, 0.5, 0.618, 0.786, 1.0, 1.618] {
+                                let off = [(c[0] - a[0]) * r, (c[1] - a[1]) * r];
+                                let p = [a[0] + off[0], a[1] + off[1]];
+                                let q = [b[0] + off[0], b[1] + off[1]];
+                                let (p, q) = extend_segment(p, q, bounds, false, true);
+                                plot_ui.line(
+                                    Line::new(PlotPoints::from(vec![p, q]))
+                                        .color(egui::Color32::from_rgb(80, 190, 200)),
+                                );
+                                plot_ui.text(Text::new(
+                                    PlotPoint::new(p[0], p[1]),
+                                    egui::RichText::new(format!("{:.3}", r))
+                                        .color(egui::Color32::from_rgb(80, 190, 200)),
+                                ));
+                            }
+                        }
+                        Drawn::FibTimeZone(a, b) => {
+                            let unit = b[0] - a[0];
+                            for n in [0.0, 1.0, 2.0, 3.0, 5.0, 8.0, 13.0, 21.0, 34.0, 55.0, 89.0] {
+                                let x = a[0] + unit * n;
+                                plot_ui.vline(
+                                    egui_plot::VLine::new(x)
+                                        .color(egui::Color32::from_rgb(80, 190, 200)),
+                                );
+                                plot_ui.text(Text::new(
+                                    PlotPoint::new(x, a[1]),
+                                    egui::RichText::new(format!("{:.0}", n))
+                                        .color(egui::Color32::from_rgb(80, 190, 200)),
+                                ));
+                            }
+                        }
+                        Drawn::TrendFibTime(pts) => {
+                            let [a, b, c] = *pts;
+                            let unit = b[0] - a[0];
+                            plot_ui.line(
+                                Line::new(PlotPoints::from(vec![a, b, c]))
+                                    .color(egui::Color32::from_rgb(80, 190, 200)),
+                            );
+                            for r in [0.382, 0.5, 0.618, 0.786, 1.0, 1.272, 1.414, 1.618, 2.0, 2.618] {
+                                let x = c[0] + unit * r;
+                                plot_ui.vline(
+                                    egui_plot::VLine::new(x)
+                                        .color(egui::Color32::from_rgb(80, 190, 200)),
+                                );
+                                plot_ui.text(Text::new(
+                                    PlotPoint::new(x, c[1]),
+                                    egui::RichText::new(format!("{:.3}", r))
+                                        .color(egui::Color32::from_rgb(80, 190, 200)),
+                                ));
+                            }
+                        }
+                        Drawn::SpeedFan(a, b) => {
+                            let bounds = plot_ui.plot_bounds();
+                            for r in [0.25, 0.382, 0.5, 0.618, 0.75, 1.0] {
+                                let target = [b[0], a[1] + (b[1] - a[1]) * r];
+                                let (p, q) = extend_segment(*a, target, bounds, false, true);
+                                plot_ui.line(
+                                    Line::new(PlotPoints::from(vec![p, q]))
+                                        .color(egui::Color32::from_rgb(80, 190, 200)),
+                                );
+                                plot_ui.text(Text::new(
+                                    PlotPoint::new(target[0], target[1]),
+                                    egui::RichText::new(format!("{:.3}", r))
+                                        .color(egui::Color32::from_rgb(80, 190, 200)),
+                                ));
+                            }
+                            plot_ui.vline(
+                                egui_plot::VLine::new(b[0])
+                                    .color(egui::Color32::from_rgba_unmultiplied(80, 190, 200, 120)),
+                            );
+                        }
+                        Drawn::FibCircles(a, b) | Drawn::SpeedArcs(a, b) => {
+                            let rx = (b[0] - a[0]).abs();
+                            let ry = (b[1] - a[1]).abs();
+                            for r in [0.382, 0.5, 0.618, 0.786, 1.0, 1.618] {
+                                let pts: Vec<[f64; 2]> = (0..=72)
+                                    .map(|i| {
+                                        let t = i as f64 / 72.0 * std::f64::consts::TAU;
+                                        [a[0] + rx * r * t.cos(), a[1] + ry * r * t.sin()]
+                                    })
+                                    .collect();
+                                plot_ui.line(
+                                    Line::new(PlotPoints::from(pts))
+                                        .color(egui::Color32::from_rgb(80, 190, 200)),
+                                );
+                                plot_ui.text(Text::new(
+                                    PlotPoint::new(a[0] + rx * r, a[1]),
+                                    egui::RichText::new(format!("{:.3}", r))
+                                        .color(egui::Color32::from_rgb(80, 190, 200)),
+                                ));
+                            }
+                        }
+                        Drawn::FibSpiral(a, b) => {
+                            let rx = (b[0] - a[0]).abs().max(1.0);
+                            let ry = (b[1] - a[1]).abs().max(1.0);
+                            // Golden spiral: radius grows by phi every quarter turn.
+                            let pts: Vec<[f64; 2]> = (0..=240)
+                                .map(|i| {
+                                    let t = i as f64 / 240.0 * std::f64::consts::TAU * 2.5;
+                                    let grow = 1.618f64.powf(t / (std::f64::consts::FRAC_PI_2));
+                                    let scale = grow / 1.618f64.powf(10.0);
+                                    [
+                                        a[0] + rx * scale * t.cos(),
+                                        a[1] + ry * scale * t.sin(),
+                                    ]
+                                })
+                                .collect();
+                            plot_ui.line(
+                                Line::new(PlotPoints::from(pts))
+                                    .color(egui::Color32::from_rgb(80, 190, 200))
+                                    .width(1.4),
+                            );
+                        }
+                        Drawn::FibWedge(pts) => {
+                            let [center, p1, p2] = *pts;
+                            let bounds = plot_ui.plot_bounds();
+                            let a1 = (p1[1] - center[1]).atan2(p1[0] - center[0]);
+                            let a2 = (p2[1] - center[1]).atan2(p2[0] - center[0]);
+                            let radius = ((p1[0] - center[0]).powi(2)
+                                + (p1[1] - center[1]).powi(2))
+                            .sqrt();
+                            for r in [0.0, 0.236, 0.382, 0.5, 0.618, 0.786, 1.0] {
+                                let ang = a1 + (a2 - a1) * r;
+                                let target = [
+                                    center[0] + radius * ang.cos(),
+                                    center[1] + radius * ang.sin(),
+                                ];
+                                let (p, q) =
+                                    extend_segment(center, target, bounds, false, true);
+                                plot_ui.line(
+                                    Line::new(PlotPoints::from(vec![p, q]))
+                                        .color(egui::Color32::from_rgb(80, 190, 200)),
+                                );
+                            }
+                            let arc: Vec<[f64; 2]> = (0..=48)
+                                .map(|i| {
+                                    let ang = a1 + (a2 - a1) * i as f64 / 48.0;
+                                    [
+                                        center[0] + radius * ang.cos(),
+                                        center[1] + radius * ang.sin(),
+                                    ]
+                                })
+                                .collect();
+                            plot_ui.line(
+                                Line::new(PlotPoints::from(arc))
+                                    .color(egui::Color32::from_rgb(80, 190, 200)),
+                            );
+                        }
+                        Drawn::Pitchfan(pts) => {
+                            let bounds = plot_ui.plot_bounds();
+                            for (p, q) in
+                                pitchfork_lines(*pts, PitchforkKind::Andrews, bounds)
+                            {
+                                plot_ui.line(
+                                    Line::new(PlotPoints::from(vec![p, q]))
+                                        .color(egui::Color32::from_rgb(170, 120, 230)),
+                                );
+                            }
+                            // Fan from origin through fib fractions of pivot span.
+                            let [origin, p1, p2] = *pts;
+                            for r in [0.236, 0.382, 0.5, 0.618, 0.786] {
+                                let target = [
+                                    p1[0] + (p2[0] - p1[0]) * r,
+                                    p1[1] + (p2[1] - p1[1]) * r,
+                                ];
+                                let (p, q) =
+                                    extend_segment(origin, target, bounds, false, true);
+                                plot_ui.line(
+                                    Line::new(PlotPoints::from(vec![p, q]))
+                                        .color(egui::Color32::from_rgb(80, 190, 200)),
+                                );
+                            }
+                        }
+                        Drawn::GannBox(a, b) | Drawn::GannSquare(a, b) => {
+                            let (x1, x2) = (a[0].min(b[0]), a[0].max(b[0]));
+                            let (y1, y2) = (a[1].min(b[1]), a[1].max(b[1]));
+                            let col = egui::Color32::from_rgb(200, 170, 90);
+                            for r in [0.0, 0.125, 0.25, 0.382, 0.5, 0.618, 0.75, 0.875, 1.0] {
+                                let x = x1 + (x2 - x1) * r;
+                                let y = y1 + (y2 - y1) * r;
+                                plot_ui.line(
+                                    Line::new(PlotPoints::from(vec![[x, y1], [x, y2]]))
+                                        .color(col),
+                                );
+                                plot_ui.line(
+                                    Line::new(PlotPoints::from(vec![[x1, y], [x2, y]]))
+                                        .color(col),
+                                );
+                            }
+                            // Diagonals (1x1 and corners).
+                            for (p, q) in [
+                                ([x1, y1], [x2, y2]),
+                                ([x1, y2], [x2, y1]),
+                            ] {
+                                plot_ui.line(
+                                    Line::new(PlotPoints::from(vec![p, q]))
+                                        .color(col)
+                                        .width(1.3),
+                                );
+                            }
+                        }
+                        Drawn::GannSquareFixed(a, b) => {
+                            // Fixed square: side = bar distance, price side equal
+                            // in data units from the anchor.
+                            let side_x = (b[0] - a[0]).abs().max(1.0);
+                            let dir_y = if b[1] >= a[1] { 1.0 } else { -1.0 };
+                            let corner = [a[0] + side_x, a[1] + dir_y * side_x];
+                            let col = egui::Color32::from_rgb(200, 170, 90);
+                            let (x1, x2) = (a[0], corner[0]);
+                            let (y1, y2) = (a[1].min(corner[1]), a[1].max(corner[1]));
+                            for i in 0..=8 {
+                                let r = i as f64 / 8.0;
+                                let x = x1 + (x2 - x1) * r;
+                                let y = y1 + (y2 - y1) * r;
+                                plot_ui.line(
+                                    Line::new(PlotPoints::from(vec![[x, y1], [x, y2]]))
+                                        .color(col),
+                                );
+                                plot_ui.line(
+                                    Line::new(PlotPoints::from(vec![[x1, y], [x2, y]]))
+                                        .color(col),
+                                );
+                            }
+                            for (p, q) in [([x1, y1], [x2, y2]), ([x1, y2], [x2, y1])] {
+                                plot_ui.line(
+                                    Line::new(PlotPoints::from(vec![p, q]))
+                                        .color(col)
+                                        .width(1.3),
+                                );
+                            }
+                        }
+                        Drawn::GannFan(a, b) => {
+                            let bounds = plot_ui.plot_bounds();
+                            let dx = b[0] - a[0];
+                            let dy = b[1] - a[1];
+                            for (label, ratio) in [
+                                ("1x8", 0.125),
+                                ("1x4", 0.25),
+                                ("1x3", 1.0 / 3.0),
+                                ("1x2", 0.5),
+                                ("1x1", 1.0),
+                                ("2x1", 2.0),
+                                ("3x1", 3.0),
+                                ("4x1", 4.0),
+                                ("8x1", 8.0),
+                            ] {
+                                let target = [a[0] + dx, a[1] + dy * ratio];
+                                let (p, q) =
+                                    extend_segment(*a, target, bounds, false, true);
+                                plot_ui.line(
+                                    Line::new(PlotPoints::from(vec![p, q]))
+                                        .color(egui::Color32::from_rgb(200, 170, 90))
+                                        .width(if label == "1x1" { 1.6 } else { 1.1 }),
+                                );
+                                plot_ui.text(Text::new(
+                                    PlotPoint::new(target[0], target[1]),
+                                    egui::RichText::new(label)
+                                        .color(egui::Color32::from_rgb(200, 170, 90)),
+                                ));
+                            }
+                        }
                         Drawn::Brush(pts) => {
                             if pts.len() > 1 {
                                 plot_ui.line(
@@ -2970,7 +3325,16 @@ impl AppState {
                         | Tool::Rectangle
                         | Tool::Fib
                         | Tool::Measure
-                        | Tool::Regression => {
+                        | Tool::Regression
+                        | Tool::FibTimeZone
+                        | Tool::SpeedFan
+                        | Tool::FibCircles
+                        | Tool::FibSpiral
+                        | Tool::SpeedArcs
+                        | Tool::GannBox
+                        | Tool::GannSquareFixed
+                        | Tool::GannSquare
+                        | Tool::GannFan => {
                             if let Some(start) = pending {
                                 plot_ui.line(
                                     Line::new(PlotPoints::from(vec![start, snapped]))
@@ -2984,7 +3348,12 @@ impl AppState {
                         | Tool::InsidePitchfork
                         | Tool::ParallelChannel
                         | Tool::FlatTopBottom
-                        | Tool::Disjoint => {
+                        | Tool::Disjoint
+                        | Tool::FibExt
+                        | Tool::FibChannel
+                        | Tool::TrendFibTime
+                        | Tool::FibWedge
+                        | Tool::Pitchfan => {
                             let mut pts = pending_points.clone();
                             pts.push(snapped);
                             if pts.len() > 1 {
@@ -3092,7 +3461,21 @@ impl AppState {
                                         | Tool::Pitchfork
                                         | Tool::Schiff
                                         | Tool::ModifiedSchiff
-                                        | Tool::InsidePitchfork => {
+                                        | Tool::InsidePitchfork
+                                        | Tool::FibExt
+                                        | Tool::FibChannel
+                                        | Tool::FibTimeZone
+                                        | Tool::SpeedFan
+                                        | Tool::TrendFibTime
+                                        | Tool::FibCircles
+                                        | Tool::FibSpiral
+                                        | Tool::SpeedArcs
+                                        | Tool::FibWedge
+                                        | Tool::Pitchfan
+                                        | Tool::GannBox
+                                        | Tool::GannSquareFixed
+                                        | Tool::GannSquare
+                                        | Tool::GannFan => {
                                             action = Some(DrawAction::Click(snapped))
                                         }
                                         Tool::Text => {
@@ -3223,6 +3606,20 @@ impl AppState {
                         Drawn::HRay(at) | Drawn::Crossline(at) => vec![*at],
                         Drawn::ParallelChannel(pts) | Drawn::FlatTopBottom(pts) => pts.to_vec(),
                         Drawn::Disjoint(pts) => pts.to_vec(),
+                        Drawn::FibExt(pts)
+                        | Drawn::FibChannel(pts)
+                        | Drawn::TrendFibTime(pts)
+                        | Drawn::FibWedge(pts)
+                        | Drawn::Pitchfan(pts) => pts.to_vec(),
+                        Drawn::FibTimeZone(a, b)
+                        | Drawn::SpeedFan(a, b)
+                        | Drawn::FibCircles(a, b)
+                        | Drawn::FibSpiral(a, b)
+                        | Drawn::SpeedArcs(a, b)
+                        | Drawn::GannBox(a, b)
+                        | Drawn::GannSquareFixed(a, b)
+                        | Drawn::GannSquare(a, b)
+                        | Drawn::GannFan(a, b) => vec![*a, *b],
                         Drawn::Brush(pts) => pts.clone(),
                         Drawn::TextNote(at, _) => vec![*at],
                         Drawn::Icon(at) => vec![*at],
@@ -3252,7 +3649,12 @@ impl AppState {
                     | Tool::ModifiedSchiff
                     | Tool::InsidePitchfork
                     | Tool::ParallelChannel
-                    | Tool::FlatTopBottom => Some(3),
+                    | Tool::FlatTopBottom
+                    | Tool::FibExt
+                    | Tool::FibChannel
+                    | Tool::TrendFibTime
+                    | Tool::FibWedge
+                    | Tool::Pitchfan => Some(3),
                     Tool::Disjoint => Some(4),
                     _ => None,
                 };
@@ -3271,6 +3673,15 @@ impl AppState {
                             Tool::FlatTopBottom => {
                                 Drawn::FlatTopBottom([pts[0], pts[1], pts[2]])
                             }
+                            Tool::FibExt => Drawn::FibExt([pts[0], pts[1], pts[2]]),
+                            Tool::FibChannel => {
+                                Drawn::FibChannel([pts[0], pts[1], pts[2]])
+                            }
+                            Tool::TrendFibTime => {
+                                Drawn::TrendFibTime([pts[0], pts[1], pts[2]])
+                            }
+                            Tool::FibWedge => Drawn::FibWedge([pts[0], pts[1], pts[2]]),
+                            Tool::Pitchfan => Drawn::Pitchfan([pts[0], pts[1], pts[2]]),
                             Tool::Disjoint => {
                                 Drawn::Disjoint([pts[0], pts[1], pts[2], pts[3]])
                             }
@@ -3307,6 +3718,15 @@ impl AppState {
                                 Tool::Fib => Drawn::Fib(start, p),
                                 Tool::Measure => Drawn::Measure(start, p),
                                 Tool::Regression => Drawn::Regression(start, p),
+                                Tool::FibTimeZone => Drawn::FibTimeZone(start, p),
+                                Tool::SpeedFan => Drawn::SpeedFan(start, p),
+                                Tool::FibCircles => Drawn::FibCircles(start, p),
+                                Tool::FibSpiral => Drawn::FibSpiral(start, p),
+                                Tool::SpeedArcs => Drawn::SpeedArcs(start, p),
+                                Tool::GannBox => Drawn::GannBox(start, p),
+                                Tool::GannSquareFixed => Drawn::GannSquareFixed(start, p),
+                                Tool::GannSquare => Drawn::GannSquare(start, p),
+                                Tool::GannFan => Drawn::GannFan(start, p),
                                 _ => Drawn::Trend(start, p),
                             };
                             self.drawings.push(drawn);
