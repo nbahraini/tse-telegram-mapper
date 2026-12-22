@@ -47,6 +47,12 @@ fn install_fonts(ctx: &egui::Context) {
 enum Tool {
     Cursor,
     Crosshair,
+    HCursor,
+    VCursor,
+    Dot,
+    Demonstration,
+    Magic,
+    Eraser,
     HLine,
     VLine,
     TrendLine,
@@ -110,6 +116,7 @@ enum DrawAction {
     PlaceText([f64; 2]),
     PlaceIcon([f64; 2]),
     ZoomTo([f64; 2], [f64; 2]),
+    EraseAt([f64; 2], f64, f64),
 }
 
 const GREEN: egui::Color32 = egui::Color32::from_rgb(38, 166, 154);
@@ -190,6 +197,7 @@ pub struct AppState {
     ticket_qty: String,
     ticket_price: String,
     // Parallel markets view
+    values_tooltip: bool,
     show_parallel: bool,
     parallel_cache: Option<ParallelCache>,
     parallel_years: f64,
@@ -270,6 +278,7 @@ impl Default for AppState {
             ticket_side: "buy".to_string(),
             ticket_qty: String::new(),
             ticket_price: String::new(),
+            values_tooltip: true,
             show_parallel: false,
             parallel_cache: ParallelCache::load(),
             parallel_years: 5.0,
@@ -1265,7 +1274,17 @@ impl eframe::App for AppState {
                         ui.separator();
                     }
                     let selected = self.tool == *tool
-                        || (i == 0 && self.tool == Tool::Cursor)
+                        || (i == 0
+                            && matches!(
+                                self.tool,
+                                Tool::Cursor
+                                    | Tool::HCursor
+                                    | Tool::VCursor
+                                    | Tool::Dot
+                                    | Tool::Demonstration
+                                    | Tool::Magic
+                                    | Tool::Eraser
+                            ))
                         || (i == 2 && self.tool == Tool::VLine)
                         || (i == 3 && self.tool == Tool::Rectangle);
                     match tool_button(ui, icon, tip, selected, group.is_some()) {
@@ -1323,7 +1342,16 @@ impl eframe::App for AppState {
         // Flyout submenu for toolbar groups.
         if let Some((group, y)) = self.flyout {
             let items: &[(&str, Tool)] = match group {
-                "cursor" => &[("Cursor", Tool::Cursor), ("Crosshair", Tool::Crosshair)],
+                "cursor" => &[
+                    ("+  Crosshair", Tool::Crosshair),
+                    ("- -  Horizontal cursor", Tool::HCursor),
+                    ("|  Vertical cursor", Tool::VCursor),
+                    ("•  Dot", Tool::Dot),
+                    ("↖  Arrow", Tool::Cursor),
+                    ("◎  Demonstration", Tool::Demonstration),
+                    ("*  Magic", Tool::Magic),
+                    ("x  Eraser", Tool::Eraser),
+                ],
                 "trend" => &[
                     ("Trend line", Tool::TrendLine),
                     ("Horizontal line", Tool::HLine),
@@ -1348,7 +1376,7 @@ impl eframe::App for AppState {
                         .rounding(6.0)
                         .inner_margin(6.0)
                         .show(ui, |ui| {
-                            ui.set_min_width(170.0);
+                            ui.set_min_width(if group == "cursor" { 250.0 } else { 170.0 });
                             for (label, tool) in items {
                                 if ui
                                     .selectable_label(self.tool == *tool, *label)
@@ -1359,6 +1387,16 @@ impl eframe::App for AppState {
                                     self.pending_points.clear();
                                     self.flyout = None;
                                 }
+                            }
+                            if group == "cursor" {
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    ui.label("Values tooltip");
+                                    let label = if self.values_tooltip { "On" } else { "Off" };
+                                    if ui.selectable_label(self.values_tooltip, label).clicked() {
+                                        self.values_tooltip = !self.values_tooltip;
+                                    }
+                                });
                             }
                         });
                 });
@@ -2280,6 +2318,9 @@ impl AppState {
         let brush_current = &mut self.brush_current;
         let mut icon_positions: Vec<egui::Pos2> = Vec::new();
         let icon_positions_ref = &mut icon_positions;
+        let mut cursor_overlay: Option<(egui::Pos2, Tool, egui::Rect)> = None;
+        let cursor_overlay_ref = &mut cursor_overlay;
+        let values_tooltip = self.values_tooltip;
         let zoom_start = &mut self.zoom_start;
         let reset_x = (start as f64 - 1.0, bars.len() as f64);
         let reset_y = if bars.is_empty() {
@@ -2310,7 +2351,16 @@ impl AppState {
             .height(340.0)
             .allow_scroll(false)
             .allow_zoom(false)
-            .allow_drag(matches!(tool, Tool::Cursor | Tool::Crosshair))
+            .allow_drag(matches!(
+                tool,
+                Tool::Cursor
+                    | Tool::Crosshair
+                    | Tool::HCursor
+                    | Tool::VCursor
+                    | Tool::Dot
+                    | Tool::Demonstration
+                    | Tool::Magic
+            ))
             // Drawings/crosshair must never rescale the chart (TradingView
             // behaviour); bounds come from reset/wheel/drag/zoom only.
             .auto_bounds(egui::Vec2b { x: false, y: false })
@@ -2536,20 +2586,51 @@ impl AppState {
                     let raw = [coord.x, coord.y];
                     let snapped = snap_point(bars, raw, magnet);
                     match tool {
-                        Tool::Crosshair => {
-                            plot_ui.vline(egui_plot::VLine::new(coord.x).color(egui::Color32::GRAY));
-                            plot_ui.hline(HLine::new(coord.y).color(egui::Color32::GRAY));
-                            let idx = coord.x.round() as i64;
-                            let label = if idx >= 0 && (idx as usize) < dates.len() {
-                                format!("{}  {:.0}", dates[idx as usize], coord.y)
-                            } else {
-                                format!("{:.0}", coord.y)
-                            };
-                            plot_ui.text(Text::new(
-                                PlotPoint::new(coord.x, coord.y),
-                                egui::RichText::new(label)
-                                    .color(egui::Color32::from_rgb(19, 23, 34)),
-                            ));
+                        Tool::Crosshair
+                        | Tool::HCursor
+                        | Tool::VCursor
+                        | Tool::Dot
+                        | Tool::Demonstration
+                        | Tool::Magic
+                        | Tool::Eraser => {
+                            if matches!(tool, Tool::Crosshair | Tool::VCursor) {
+                                plot_ui
+                                    .vline(egui_plot::VLine::new(coord.x).color(egui::Color32::GRAY));
+                            }
+                            if matches!(tool, Tool::Crosshair | Tool::HCursor) {
+                                plot_ui.hline(HLine::new(coord.y).color(egui::Color32::GRAY));
+                            }
+                            if matches!(
+                                tool,
+                                Tool::Dot | Tool::Demonstration | Tool::Magic | Tool::Eraser
+                            ) {
+                                *cursor_overlay_ref = Some((
+                                    plot_ui.screen_from_plot(coord),
+                                    tool,
+                                    plot_ui.response().rect,
+                                ));
+                            }
+                            if values_tooltip && tool != Tool::Eraser {
+                                let idx = coord.x.round() as i64;
+                                let label =
+                                    if idx >= 0 && (idx as usize) < dates.len() && (idx as usize) < bars.len() {
+                                        let b = &bars[idx as usize];
+                                        format!(
+                                            "{}  O {:.0} H {:.0} L {:.0} C {:.0}",
+                                            dates[idx as usize], b.open, b.high, b.low, b.close
+                                        )
+                                    } else {
+                                        format!("{:.0}", coord.y)
+                                    };
+                                plot_ui.text(Text::new(
+                                    PlotPoint::new(coord.x, coord.y),
+                                    egui::RichText::new(label)
+                                        .color(egui::Color32::from_rgb(19, 23, 34))
+                                        .background_color(egui::Color32::from_rgba_unmultiplied(
+                                            255, 255, 255, 210,
+                                        )),
+                                ));
+                            }
                         }
                         Tool::TrendLine | Tool::Rectangle | Tool::Fib | Tool::Measure => {
                             if let Some(start) = pending {
@@ -2659,6 +2740,14 @@ impl AppState {
                                         Tool::Icon => {
                                             action = Some(DrawAction::PlaceIcon(snapped))
                                         }
+                                        Tool::Eraser => {
+                                            let b = plot_ui.plot_bounds();
+                                            action = Some(DrawAction::EraseAt(
+                                                raw,
+                                                (b.max()[0] - b.min()[0]).abs().max(1.0),
+                                                (b.max()[1] - b.min()[1]).abs().max(1.0),
+                                            ));
+                                        }
                                         _ => {}
                                     }
                                 }
@@ -2671,6 +2760,76 @@ impl AppState {
         for c in icon_positions {
             draw_tool_icon(ui.painter(), c, "smiley", DRAW_COLOR);
         }
+        if let Some((pos, mode, rect)) = cursor_overlay {
+            let painter = ui.painter();
+            match mode {
+                Tool::Dot => {
+                    painter.circle_filled(pos, 4.0, egui::Color32::from_rgb(41, 98, 255));
+                    painter.circle_stroke(
+                        pos,
+                        4.0,
+                        egui::Stroke::new(1.5, egui::Color32::WHITE),
+                    );
+                }
+                Tool::Demonstration => {
+                    painter.circle_filled(
+                        pos,
+                        42.0,
+                        egui::Color32::from_rgba_unmultiplied(250, 200, 60, 70),
+                    );
+                    painter.circle_stroke(
+                        pos,
+                        42.0,
+                        egui::Stroke::new(2.0, egui::Color32::from_rgb(250, 170, 40)),
+                    );
+                    painter.circle_filled(pos, 3.0, egui::Color32::from_rgb(250, 170, 40));
+                }
+                Tool::Magic => {
+                    // Spotlight: dim everything except a circle at the pointer.
+                    let dim = egui::Color32::from_rgba_unmultiplied(10, 10, 20, 165);
+                    let r = 80.0;
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x, pos.y - r)),
+                        0.0,
+                        dim,
+                    );
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(egui::pos2(rect.min.x, pos.y + r), rect.max),
+                        0.0,
+                        dim,
+                    );
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(rect.min.x, pos.y - r),
+                            egui::pos2(pos.x - r, pos.y + r),
+                        ),
+                        0.0,
+                        dim,
+                    );
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(pos.x + r, pos.y - r),
+                            egui::pos2(rect.max.x, pos.y + r),
+                        ),
+                        0.0,
+                        dim,
+                    );
+                    painter.circle_stroke(
+                        pos,
+                        r,
+                        egui::Stroke::new(1.5, egui::Color32::from_rgb(160, 200, 255)),
+                    );
+                }
+                Tool::Eraser => {
+                    painter.rect_stroke(
+                        egui::Rect::from_center_size(pos, egui::vec2(22.0, 22.0)),
+                        3.0,
+                        egui::Stroke::new(1.8, egui::Color32::from_rgb(239, 83, 80)),
+                    );
+                }
+                _ => {}
+            }
+        }
 
         match action {
             Some(DrawAction::AddHLine(y)) => self.drawings.push(Drawn::HLine(y)),
@@ -2680,6 +2839,40 @@ impl AppState {
                 self.text_popup = Some(at);
             }
             Some(DrawAction::PlaceIcon(at)) => self.drawings.push(Drawn::Icon(at)),
+            Some(DrawAction::EraseAt(p, x_span, y_span)) => {
+                // Remove the nearest drawing (distance normalized by span).
+                let dist = |q: [f64; 2]| {
+                    ((q[0] - p[0]) / x_span).powi(2) + ((q[1] - p[1]) / y_span).powi(2)
+                };
+                let mut best: Option<(usize, f64)> = None;
+                for (i, d) in self.drawings.iter().enumerate() {
+                    let pts: Vec<[f64; 2]> = match d {
+                        Drawn::HLine(y) => vec![[p[0], *y]],
+                        Drawn::VLine(x) => vec![[*x, p[1]]],
+                        Drawn::Trend(a, b)
+                        | Drawn::Rect(a, b)
+                        | Drawn::Fib(a, b)
+                        | Drawn::Measure(a, b) => vec![*a, *b],
+                        Drawn::Pitchfork(pts) => pts.to_vec(),
+                        Drawn::Brush(pts) => pts.clone(),
+                        Drawn::TextNote(at, _) => vec![*at],
+                        Drawn::Icon(at) => vec![*at],
+                    };
+                    if let Some(m) = pts.iter().map(|q| dist(*q)).fold(None, |acc: Option<f64>, v| {
+                        Some(acc.map(|a| a.min(v)).unwrap_or(v))
+                    }) {
+                        if best.map(|(_, bd)| m < bd).unwrap_or(true) {
+                            best = Some((i, m));
+                        }
+                    }
+                }
+                if let Some((i, d)) = best {
+                    if d < 0.02 {
+                        self.drawings.remove(i);
+                        self.status = "Drawing erased".to_string();
+                    }
+                }
+            }
             Some(DrawAction::ZoomTo(a, b)) => {
                 self.zoom_bounds = Some((a, b));
             }

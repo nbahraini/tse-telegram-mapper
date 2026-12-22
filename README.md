@@ -42,6 +42,7 @@ cargo build --release
 - Click any symbol in the sidebar to load its chart
 - Price line chart + RSI(14) chart with 30/70 levels
 - TradingView-style scaling: wheel over the chart or date axis scales time, wheel over the price axis scales price; drag an axis to scale it, double-click an axis to reset it. Indicator panes share the time axis.
+- TradingView-style cursors menu: Crosshair, Horizontal/Vertical cursor, Dot, Arrow, Demonstration (highlight circle), Magic (spotlight), Eraser (click a drawing to delete it), values-tooltip toggle (date + OHLC at pointer)
 - TradingView-style left drawing toolbar: crosshair, trend line, horizontal/vertical line, pitchfork, rectangle, Fibonacci, brush, text, icon marker, measure/ruler, zoom (drag a rectangle), magnet (snap to OHLC), lock drawings, undo, remove all. Groups with a chevron open a flyout submenu.
 - Current price and RSI zone coloring
 - Parallel markets (بازارهای موازی) view: TSE index vs free dollar, 18k gold, Emami coin, euro, gold ounce, Bitcoin — daily history from TGJU (unofficial, cached in `parallel-cache.json`), normalized cumulative-growth chart (1Y/3Y/5Y/10Y/All), rolling 3-month return cycle chart, returns table (1m–3y), daily-return correlations vs TSE and vs dollar, cycle-phase ranking (leading/rising/cooling/lagging), dollar→TSE lead-lag estimate, and per-market last-data dates. Housing/car excluded: no reliable daily series.
