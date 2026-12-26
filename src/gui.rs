@@ -87,6 +87,20 @@ enum Tool {
     GannSquareFixed,
     GannSquare,
     GannFan,
+    Xabcd,
+    Cypher,
+    HeadShoulders,
+    Abcd,
+    TrianglePattern,
+    ThreeDrives,
+    ElliottImpulse,
+    ElliottCorrection,
+    ElliottTriangle,
+    ElliottDoubleCombo,
+    ElliottTripleCombo,
+    CyclicLines,
+    TimeCycles,
+    SineLine,
     Brush,
     Text,
     Icon,
@@ -129,6 +143,55 @@ enum PitchforkKind {
     Inside,
 }
 
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+enum PatternKind {
+    Xabcd,
+    Cypher,
+    HeadShoulders,
+    Abcd,
+    Triangle,
+    ThreeDrives,
+    ElliottImpulse,
+    ElliottCorrection,
+    ElliottTriangle,
+    ElliottDoubleCombo,
+    ElliottTripleCombo,
+    CyclicLines,
+    TimeCycles,
+    SineLine,
+}
+
+impl PatternKind {
+    fn labels(&self) -> &'static [&'static str] {
+        match self {
+            PatternKind::Xabcd | PatternKind::Cypher => &["X", "A", "B", "C", "D"],
+            PatternKind::HeadShoulders => &["", "LS", "", "H", "", "RS", ""],
+            PatternKind::Abcd => &["A", "B", "C", "D"],
+            PatternKind::Triangle => &["A", "B", "C", "D", "E"],
+            PatternKind::ThreeDrives => &["", "1", "", "2", "", "3", ""],
+            PatternKind::ElliottImpulse => &["0", "1", "2", "3", "4", "5"],
+            PatternKind::ElliottCorrection => &["0", "A", "B", "C"],
+            PatternKind::ElliottTriangle => &["0", "A", "B", "C", "D", "E"],
+            PatternKind::ElliottDoubleCombo => &["0", "W", "X", "Y"],
+            PatternKind::ElliottTripleCombo => &["0", "W", "X", "Y", "X", "Z"],
+            PatternKind::CyclicLines | PatternKind::TimeCycles | PatternKind::SineLine => &[],
+        }
+    }
+    fn points_needed(&self) -> usize {
+        match self {
+            PatternKind::Xabcd | PatternKind::Cypher | PatternKind::Triangle => 5,
+            PatternKind::HeadShoulders | PatternKind::ThreeDrives => 7,
+            PatternKind::Abcd
+            | PatternKind::ElliottCorrection
+            | PatternKind::ElliottDoubleCombo => 4,
+            PatternKind::ElliottImpulse
+            | PatternKind::ElliottTriangle
+            | PatternKind::ElliottTripleCombo => 6,
+            PatternKind::CyclicLines | PatternKind::TimeCycles | PatternKind::SineLine => 2,
+        }
+    }
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 enum Drawn {
     HLine(f64),
@@ -162,6 +225,7 @@ enum Drawn {
     GannSquareFixed([f64; 2], [f64; 2]),
     GannSquare([f64; 2], [f64; 2]),
     GannFan([f64; 2], [f64; 2]),
+    Pattern(Vec<[f64; 2]>, PatternKind),
     Brush(Vec<[f64; 2]>),
     TextNote([f64; 2], String),
     Icon([f64; 2]),
@@ -258,6 +322,8 @@ pub struct AppState {
     // Parallel markets view
     values_tooltip: bool,
     drawings_snapshot: String,
+    price_h: f32,
+    sub_h: f32,
     show_parallel: bool,
     parallel_cache: Option<ParallelCache>,
     parallel_years: f64,
@@ -270,7 +336,7 @@ impl Default for AppState {
         let watch_symbols = Arc::new(Mutex::new(alert_store.watched_symbols()));
         let (alert_tx, alert_rx) = channel::<Snapshot>();
         spawn_alert_poller(watch_symbols.clone(), alert_tx);
-        Self {
+        let mut state = Self {
             rt: Arc::new(Runtime::new().expect("tokio runtime")),
             symbol_input: String::new(),
             current_symbol: String::new(),
@@ -340,10 +406,38 @@ impl Default for AppState {
             ticket_price: String::new(),
             values_tooltip: true,
             drawings_snapshot: String::new(),
+            price_h: 340.0,
+            sub_h: 120.0,
             show_parallel: false,
             parallel_cache: ParallelCache::load(),
             parallel_years: 5.0,
+        };
+        // TSE_DEMO=1: synthetic bars so layout can be verified offline.
+        if std::env::var("TSE_DEMO").is_ok() {
+            let mut price = 500.0f64;
+            for i in 0..200 {
+                let drift = ((i as f64) * 0.11).sin() * 6.0 + 1.2;
+                let open = price;
+                let close = (price + drift).max(50.0);
+                state.bars.push(OhlcvBar {
+                    date: format!("2026{:04}", 101 + i),
+                    open,
+                    high: open.max(close) + 4.0,
+                    low: open.min(close) - 4.0,
+                    close,
+                    volume: 1_000_000.0 + (i as f64 * 37_000.0) % 5_000_000.0,
+                });
+                price = close;
+            }
+            state.prices = state.bars.iter().map(|b| b.close).collect();
+            state.dates = state.bars.iter().map(|b| b.date.clone()).collect();
+            state.rsi = calculate_rsi(&state.prices, 14);
+            state.current_symbol = "DEMO".to_string();
+            state.name = "Demo".to_string();
+            state.show_macd = true;
+            state.reset_view = true;
         }
+        state
     }
 }
 
@@ -951,6 +1045,26 @@ struct SavedDrawings {
     drawings: Vec<Drawn>,
 }
 
+fn pattern_kind(tool: Tool) -> Option<PatternKind> {
+    Some(match tool {
+        Tool::Xabcd => PatternKind::Xabcd,
+        Tool::Cypher => PatternKind::Cypher,
+        Tool::HeadShoulders => PatternKind::HeadShoulders,
+        Tool::Abcd => PatternKind::Abcd,
+        Tool::TrianglePattern => PatternKind::Triangle,
+        Tool::ThreeDrives => PatternKind::ThreeDrives,
+        Tool::ElliottImpulse => PatternKind::ElliottImpulse,
+        Tool::ElliottCorrection => PatternKind::ElliottCorrection,
+        Tool::ElliottTriangle => PatternKind::ElliottTriangle,
+        Tool::ElliottDoubleCombo => PatternKind::ElliottDoubleCombo,
+        Tool::ElliottTripleCombo => PatternKind::ElliottTripleCombo,
+        Tool::CyclicLines => PatternKind::CyclicLines,
+        Tool::TimeCycles => PatternKind::TimeCycles,
+        Tool::SineLine => PatternKind::SineLine,
+        _ => return None,
+    })
+}
+
 fn drawings_path() -> std::path::PathBuf {
     if let Ok(p) = std::env::var("TSE_DRAWINGS_FILE") {
         return std::path::PathBuf::from(p);
@@ -1021,7 +1135,7 @@ fn shift_drawings(drawings: &mut [Drawn], dx: f64) {
                     shift_pt(p, dx);
                 }
             }
-            Drawn::Brush(pts) => {
+            Drawn::Brush(pts) | Drawn::Pattern(pts, _) => {
                 for p in pts {
                     shift_pt(p, dx);
                 }
@@ -1545,12 +1659,13 @@ impl eframe::App for AppState {
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 // (icon, tooltip, tool, flyout group)
-                let groups: [(&str, &str, Tool, Option<&'static str>); 11] = [
+                let groups: [(&str, &str, Tool, Option<&'static str>); 12] = [
                     ("crosshair", "Cursor / Crosshair", Tool::Crosshair, Some("cursor")),
                     ("trend", "Trend line", Tool::TrendLine, Some("trend")),
                     ("hlines", "Horizontal / Vertical line", Tool::HLine, Some("lines")),
                     ("pitchfork", "Pitchfork / Rectangle", Tool::Pitchfork, Some("shapes")),
                     ("fib", "Fibonacci / Gann", Tool::Fib, Some("fib")),
+                    ("pitchfork", "Patterns", Tool::Xabcd, Some("patterns")),
                     ("brush", "Brush (freehand)", Tool::Brush, None),
                     ("text", "Text", Tool::Text, None),
                     ("smiley", "Icon marker", Tool::Icon, None),
@@ -1595,6 +1710,24 @@ impl eframe::App for AppState {
                                     | Tool::InsidePitchfork
                             ))
                         || (i == 2 && matches!(self.tool, Tool::VLine | Tool::HRay | Tool::Crossline))
+                        || (i == 5
+                            && matches!(
+                                self.tool,
+                                Tool::Xabcd
+                                    | Tool::Cypher
+                                    | Tool::HeadShoulders
+                                    | Tool::Abcd
+                                    | Tool::TrianglePattern
+                                    | Tool::ThreeDrives
+                                    | Tool::ElliottImpulse
+                                    | Tool::ElliottCorrection
+                                    | Tool::ElliottTriangle
+                                    | Tool::ElliottDoubleCombo
+                                    | Tool::ElliottTripleCombo
+                                    | Tool::CyclicLines
+                                    | Tool::TimeCycles
+                                    | Tool::SineLine
+                            ))
                         || (i == 4
                             && matches!(
                                 self.tool,
@@ -1716,6 +1849,22 @@ impl eframe::App for AppState {
                     ("", "Gann square", Tool::GannSquare, ""),
                     ("", "Gann fan", Tool::GannFan, ""),
                 ],
+                "patterns" => &[
+                    ("CHART PATTERNS", "XABCD pattern", Tool::Xabcd, ""),
+                    ("", "Cypher pattern", Tool::Cypher, ""),
+                    ("", "Head and shoulders", Tool::HeadShoulders, ""),
+                    ("", "ABCD pattern", Tool::Abcd, ""),
+                    ("", "Triangle pattern", Tool::TrianglePattern, ""),
+                    ("", "Three drives pattern", Tool::ThreeDrives, ""),
+                    ("ELLIOTT WAVES", "Elliott impulse wave (1-2-3-4-5)", Tool::ElliottImpulse, ""),
+                    ("", "Elliott correction wave (A-B-C)", Tool::ElliottCorrection, ""),
+                    ("", "Elliott triangle wave (A-B-C-D-E)", Tool::ElliottTriangle, ""),
+                    ("", "Elliott double combo wave (W-X-Y)", Tool::ElliottDoubleCombo, ""),
+                    ("", "Elliott triple combo wave (W-X-Y-X-Z)", Tool::ElliottTripleCombo, ""),
+                    ("CYCLES", "Cyclic lines", Tool::CyclicLines, ""),
+                    ("", "Time cycles", Tool::TimeCycles, ""),
+                    ("", "Sine line", Tool::SineLine, ""),
+                ],
                 "lines" => &[
                     ("", "Horizontal line", Tool::HLine, "Alt + H"),
                     ("", "Horizontal ray", Tool::HRay, "Alt + J"),
@@ -1740,8 +1889,8 @@ impl eframe::App for AppState {
                         .rounding(6.0)
                         .inner_margin(6.0)
                         .show(ui, |ui| {
-                            ui.set_min_width(if group == "trend" || group == "fib" { 320.0 } else { 250.0 });
-                            if group == "trend" || group == "fib" {
+                            ui.set_min_width(if group == "trend" || group == "fib" || group == "patterns" { 340.0 } else { 250.0 });
+                            if group == "trend" || group == "fib" || group == "patterns" {
                                 ui.set_min_height(560.0);
                             }
                             ui.spacing_mut().item_spacing.y = 1.0;
@@ -2304,7 +2453,30 @@ impl eframe::App for AppState {
                     }
 
                     if !self.prices.is_empty() {
-                        egui::ScrollArea::vertical().show(ui, |ui| {
+                        // Fit price + every enabled sub-panel in the window,
+                        // TradingView style — nothing below the fold.
+                        let subs = [
+                            self.show_volume,
+                            self.show_rsi,
+                            self.show_stoch,
+                            self.show_cci,
+                            self.show_macd,
+                            self.show_obv,
+                            self.show_atr,
+                        ]
+                        .iter()
+                        .filter(|b| **b)
+                        .count() as f32;
+                        let avail = ui.available_height();
+                        self.sub_h = if subs > 0.0 {
+                            ((avail * 0.48) / subs).clamp(64.0, 130.0)
+                        } else {
+                            120.0
+                        };
+                        self.price_h =
+                            (avail - subs * (self.sub_h + 24.0) - 6.0).max(200.0);
+                        {
+                            let ui = ui;
                             self.price_chart(ui);
                             if self.show_volume {
                                 self.volume_chart(ui);
@@ -2327,7 +2499,7 @@ impl eframe::App for AppState {
                             if self.show_atr {
                                 self.atr_chart(ui);
                             }
-                        });
+                        }
                     } else {
                         ui.label("No price data loaded yet.");
                     }
@@ -2738,7 +2910,7 @@ impl AppState {
         );
 
         Plot::new("price_plot")
-            .height(340.0)
+            .height(self.price_h)
             .allow_scroll(false)
             .allow_zoom(false)
             .allow_drag(matches!(
@@ -3346,6 +3518,108 @@ impl AppState {
                                 ));
                             }
                         }
+                        Drawn::Pattern(pts, kind) => {
+                            let col = egui::Color32::from_rgb(240, 160, 60);
+                            match kind {
+                                PatternKind::CyclicLines => {
+                                    if pts.len() >= 2 {
+                                        let unit = pts[1][0] - pts[0][0];
+                                        for i in 0..=20 {
+                                            let x = pts[0][0] + unit * i as f64;
+                                            plot_ui.vline(
+                                                egui_plot::VLine::new(x).color(col),
+                                            );
+                                        }
+                                    }
+                                }
+                                PatternKind::TimeCycles => {
+                                    if pts.len() >= 2 {
+                                        let rx = ((pts[1][0] - pts[0][0]) / 2.0).abs();
+                                        let ry = (pts[1][1] - pts[0][1]).abs();
+                                        let cy = pts[0][1];
+                                        for k in 0..8 {
+                                            let cx = pts[0][0] + rx + k as f64 * rx * 2.0;
+                                            let arc: Vec<[f64; 2]> = (0..=36)
+                                                .map(|i| {
+                                                    let t = i as f64 / 36.0
+                                                        * std::f64::consts::PI;
+                                                    [cx + rx * t.cos(), cy + ry * t.sin()]
+                                                })
+                                                .collect();
+                                            plot_ui.line(
+                                                Line::new(PlotPoints::from(arc)).color(col),
+                                            );
+                                        }
+                                    }
+                                }
+                                PatternKind::SineLine => {
+                                    if pts.len() >= 2 {
+                                        let period = (pts[1][0] - pts[0][0]).abs().max(1.0);
+                                        let amp = (pts[1][1] - pts[0][1]).abs();
+                                        let wave: Vec<[f64; 2]> = (0..=200)
+                                            .map(|i| {
+                                                let x = pts[0][0]
+                                                    + period * 4.0 * i as f64 / 200.0;
+                                                let y = pts[0][1]
+                                                    + amp
+                                                        * ((x - pts[0][0]) / period
+                                                            * std::f64::consts::TAU)
+                                                            .sin();
+                                                [x, y]
+                                            })
+                                            .collect();
+                                        plot_ui.line(
+                                            Line::new(PlotPoints::from(wave)).color(col),
+                                        );
+                                    }
+                                }
+                                _ => {
+                                    plot_ui.line(
+                                        Line::new(PlotPoints::from(pts.clone()))
+                                            .color(col)
+                                            .width(1.4),
+                                    );
+                                    // Harmonic diagonals X-B, B-D.
+                                    if matches!(
+                                        kind,
+                                        PatternKind::Xabcd | PatternKind::Cypher
+                                    ) && pts.len() >= 5
+                                    {
+                                        for (a, b) in [(pts[0], pts[2]), (pts[2], pts[4])] {
+                                            plot_ui.line(
+                                                Line::new(PlotPoints::from(vec![a, b]))
+                                                    .color(egui::Color32::from_rgba_unmultiplied(
+                                                        240, 160, 60, 130,
+                                                    )),
+                                            );
+                                        }
+                                    }
+                                    // Head & shoulders neckline through the troughs.
+                                    if *kind == PatternKind::HeadShoulders && pts.len() >= 7 {
+                                        let bounds = plot_ui.plot_bounds();
+                                        let (p, q) = extend_segment(
+                                            pts[2], pts[4], bounds, true, true,
+                                        );
+                                        plot_ui.line(
+                                            Line::new(PlotPoints::from(vec![p, q]))
+                                                .color(egui::Color32::from_rgb(220, 80, 80)),
+                                        );
+                                    }
+                                    for (p, label) in
+                                        pts.iter().zip(kind.labels().iter())
+                                    {
+                                        if !label.is_empty() {
+                                            plot_ui.text(Text::new(
+                                                PlotPoint::new(p[0], p[1]),
+                                                egui::RichText::new(*label)
+                                                    .color(col)
+                                                    .strong(),
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         Drawn::Brush(pts) => {
                             if pts.len() > 1 {
                                 plot_ui.line(
@@ -3471,7 +3745,21 @@ impl AppState {
                         | Tool::FibChannel
                         | Tool::TrendFibTime
                         | Tool::FibWedge
-                        | Tool::Pitchfan => {
+                        | Tool::Pitchfan
+                        | Tool::Xabcd
+                        | Tool::Cypher
+                        | Tool::HeadShoulders
+                        | Tool::Abcd
+                        | Tool::TrianglePattern
+                        | Tool::ThreeDrives
+                        | Tool::ElliottImpulse
+                        | Tool::ElliottCorrection
+                        | Tool::ElliottTriangle
+                        | Tool::ElliottDoubleCombo
+                        | Tool::ElliottTripleCombo
+                        | Tool::CyclicLines
+                        | Tool::TimeCycles
+                        | Tool::SineLine => {
                             let mut pts = pending_points.clone();
                             pts.push(snapped);
                             if pts.len() > 1 {
@@ -3593,7 +3881,21 @@ impl AppState {
                                         | Tool::GannBox
                                         | Tool::GannSquareFixed
                                         | Tool::GannSquare
-                                        | Tool::GannFan => {
+                                        | Tool::GannFan
+                                        | Tool::Xabcd
+                                        | Tool::Cypher
+                                        | Tool::HeadShoulders
+                                        | Tool::Abcd
+                                        | Tool::TrianglePattern
+                                        | Tool::ThreeDrives
+                                        | Tool::ElliottImpulse
+                                        | Tool::ElliottCorrection
+                                        | Tool::ElliottTriangle
+                                        | Tool::ElliottDoubleCombo
+                                        | Tool::ElliottTripleCombo
+                                        | Tool::CyclicLines
+                                        | Tool::TimeCycles
+                                        | Tool::SineLine => {
                                             action = Some(DrawAction::Click(snapped))
                                         }
                                         Tool::Text => {
@@ -3738,6 +4040,7 @@ impl AppState {
                         | Drawn::GannSquareFixed(a, b)
                         | Drawn::GannSquare(a, b)
                         | Drawn::GannFan(a, b) => vec![*a, *b],
+                        Drawn::Pattern(pts, _) => pts.clone(),
                         Drawn::Brush(pts) => pts.clone(),
                         Drawn::TextNote(at, _) => vec![*at],
                         Drawn::Icon(at) => vec![*at],
@@ -3774,7 +4077,7 @@ impl AppState {
                     | Tool::FibWedge
                     | Tool::Pitchfan => Some(3),
                     Tool::Disjoint => Some(4),
-                    _ => None,
+                    other => pattern_kind(other).map(|k| k.points_needed()),
                 };
                 if tool == Tool::HRay {
                     self.drawings.push(Drawn::HRay(p));
@@ -3815,10 +4118,13 @@ impl AppState {
                                 [pts[0], pts[1], pts[2]],
                                 PitchforkKind::Inside,
                             ),
-                            _ => Drawn::Pitchfork(
-                                [pts[0], pts[1], pts[2]],
-                                PitchforkKind::Andrews,
-                            ),
+                            other => match pattern_kind(other) {
+                                Some(kind) => Drawn::Pattern(pts.clone(), kind),
+                                None => Drawn::Pitchfork(
+                                    [pts[0], pts[1], pts[2]],
+                                    PitchforkKind::Andrews,
+                                ),
+                            },
                         };
                         self.drawings.push(drawn);
                         self.pending_points.clear();
@@ -3892,7 +4198,7 @@ impl AppState {
             n_bars as f64 * 2.0 + 20.0,
         );
         Plot::new("volume_plot")
-            .height(80.0)
+            .height(self.sub_h)
             .allow_scroll(false)
             .allow_zoom(false)
             .allow_double_click_reset(false)
@@ -3949,7 +4255,7 @@ impl AppState {
             n_bars as f64 * 2.0 + 20.0,
         );
         Plot::new("rsi_plot")
-            .height(120.0)
+            .height(self.sub_h)
             .allow_scroll(false)
             .allow_zoom(false)
             .allow_double_click_reset(false)
@@ -4002,7 +4308,7 @@ impl AppState {
             n_bars as f64 * 2.0 + 20.0,
         );
         Plot::new("stoch_plot")
-            .height(120.0)
+            .height(self.sub_h)
             .allow_scroll(false)
             .allow_zoom(false)
             .allow_double_click_reset(false)
@@ -4060,7 +4366,7 @@ impl AppState {
             n_bars as f64 * 2.0 + 20.0,
         );
         Plot::new("cci_plot")
-            .height(120.0)
+            .height(self.sub_h)
             .allow_scroll(false)
             .allow_zoom(false)
             .allow_double_click_reset(false)
@@ -4116,7 +4422,7 @@ impl AppState {
             n_bars as f64 * 2.0 + 20.0,
         );
         Plot::new("macd_plot")
-            .height(130.0)
+            .height(self.sub_h)
             .allow_scroll(false)
             .allow_zoom(false)
             .allow_double_click_reset(false)
@@ -4183,7 +4489,7 @@ impl AppState {
             n_bars as f64 * 2.0 + 20.0,
         );
         Plot::new("obv_plot")
-            .height(110.0)
+            .height(self.sub_h)
             .allow_scroll(false)
             .allow_zoom(false)
             .allow_double_click_reset(false)
@@ -4233,7 +4539,7 @@ impl AppState {
             n_bars as f64 * 2.0 + 20.0,
         );
         Plot::new("atr_plot")
-            .height(110.0)
+            .height(self.sub_h)
             .allow_scroll(false)
             .allow_zoom(false)
             .allow_double_click_reset(false)
