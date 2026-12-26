@@ -40,6 +40,23 @@ fn install_fonts(ctx: &egui::Context) {
     if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
         family.push("vazirmatn".to_owned());
     }
+    // Emoji font from the OS when present (Segoe UI Emoji / Noto Color Emoji).
+    for path in [
+        "C:\\Windows\\Fonts\\seguiemj.ttf",
+        "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+        "/System/Library/Fonts/Apple Color Emoji.ttc",
+    ] {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts.font_data.insert(
+                "emoji".to_owned(),
+                egui::FontData::from_owned(bytes),
+            );
+            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                family.push("emoji".to_owned());
+            }
+            break;
+        }
+    }
     ctx.set_fonts(fonts);
 }
 
@@ -101,6 +118,44 @@ enum Tool {
     CyclicLines,
     TimeCycles,
     SineLine,
+    LongPosition,
+    ShortPosition,
+    PositionForecast,
+    BarsPattern,
+    GhostFeed,
+    Sector,
+    AnchoredVwap,
+    FixedRangeVp,
+    AnchoredVp,
+    PriceRange,
+    DateRange,
+    DatePriceRange,
+    Highlighter,
+    ArrowMarker,
+    Arrow,
+    ArrowMarkUp,
+    ArrowMarkDown,
+    RotatedRect,
+    PathShape,
+    CircleShape,
+    EllipseShape,
+    PolylineShape,
+    TriangleShape,
+    ArcShape,
+    CurveShape,
+    DoubleCurve,
+    Note,
+    PriceNote,
+    Pin,
+    TableNote,
+    Callout,
+    Comment,
+    PriceLabel,
+    Signpost,
+    FlagMark,
+    ImageMark,
+    PostMark,
+    IdeaMark,
     Brush,
     Text,
     Icon,
@@ -192,6 +247,48 @@ impl PatternKind {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+enum ShapeKind {
+    Arrow,
+    RotatedRect,
+    Path,
+    Circle,
+    Ellipse,
+    Polyline,
+    Triangle,
+    Arc,
+    Curve,
+    DoubleCurve,
+    Callout,
+}
+impl ShapeKind {
+    fn points_needed(&self) -> usize {
+        match self {
+            ShapeKind::Arrow | ShapeKind::Circle | ShapeKind::Ellipse | ShapeKind::Callout => 2,
+            ShapeKind::RotatedRect | ShapeKind::Triangle | ShapeKind::Arc | ShapeKind::Curve => 3,
+            ShapeKind::Path | ShapeKind::DoubleCurve => 4,
+            ShapeKind::Polyline => 5,
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+enum MarkerKind {
+    ArrowMarker,
+    ArrowUp,
+    ArrowDown,
+    Note,
+    PriceNote,
+    Pin,
+    Table,
+    Comment,
+    PriceLabel,
+    Signpost,
+    Flag,
+    Image,
+    Post,
+    Idea,
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 enum Drawn {
     HLine(f64),
@@ -226,6 +323,22 @@ enum Drawn {
     GannSquare([f64; 2], [f64; 2]),
     GannFan([f64; 2], [f64; 2]),
     Pattern(Vec<[f64; 2]>, PatternKind),
+    LongPosition([[f64; 2]; 3]),
+    ShortPosition([[f64; 2]; 3]),
+    PositionForecast([f64; 2], [f64; 2]),
+    BarsPattern([f64; 2], [f64; 2]),
+    GhostFeed([f64; 2], [f64; 2]),
+    Sector([[f64; 2]; 3]),
+    AnchoredVwap([f64; 2]),
+    FixedRangeVp([f64; 2], [f64; 2]),
+    AnchoredVp([f64; 2]),
+    PriceRange([f64; 2], [f64; 2]),
+    DateRange([f64; 2], [f64; 2]),
+    DatePriceRange([f64; 2], [f64; 2]),
+    Highlight(Vec<[f64; 2]>),
+    Shape(Vec<[f64; 2]>, ShapeKind),
+    Marker([f64; 2], MarkerKind, String),
+    Emoji([f64; 2], String),
     Brush(Vec<[f64; 2]>),
     TextNote([f64; 2], String),
     Icon([f64; 2]),
@@ -236,8 +349,11 @@ enum DrawAction {
     AddVLine(f64),
     Click([f64; 2]),
     AddBrush(Vec<[f64; 2]>),
+    AddHighlight(Vec<[f64; 2]>),
+    PlaceMarker([f64; 2], MarkerKind, bool),
+    MeasureClick([f64; 2]),
     PlaceText([f64; 2]),
-    PlaceIcon([f64; 2]),
+    PlaceIcon([f64; 2], String),
     ZoomTo([f64; 2], [f64; 2]),
     EraseAt([f64; 2], f64, f64),
 }
@@ -287,6 +403,11 @@ pub struct AppState {
     flyout: Option<(&'static str, f32)>,
     text_popup: Option<[f64; 2]>,
     text_input: String,
+    text_popup_marker: Option<MarkerKind>,
+    icon_tab: usize,
+    icon_category: usize,
+    selected_emoji: String,
+    pending_measure: Option<[f64; 2]>,
     right_panel: RightPanel,
     range: Option<usize>,
     reset_view: bool,
@@ -375,6 +496,11 @@ impl Default for AppState {
             flyout: None,
             text_popup: None,
             text_input: String::new(),
+            text_popup_marker: None,
+            icon_tab: 0,
+            icon_category: 0,
+            selected_emoji: "😀".to_string(),
+            pending_measure: None,
             right_panel: RightPanel::None,
             range: None,
             reset_view: false,
@@ -1045,6 +1171,77 @@ struct SavedDrawings {
     drawings: Vec<Drawn>,
 }
 
+fn shape_kind(tool: Tool) -> Option<ShapeKind> {
+    Some(match tool {
+        Tool::Arrow => ShapeKind::Arrow,
+        Tool::RotatedRect => ShapeKind::RotatedRect,
+        Tool::PathShape => ShapeKind::Path,
+        Tool::CircleShape => ShapeKind::Circle,
+        Tool::EllipseShape => ShapeKind::Ellipse,
+        Tool::PolylineShape => ShapeKind::Polyline,
+        Tool::TriangleShape => ShapeKind::Triangle,
+        Tool::ArcShape => ShapeKind::Arc,
+        Tool::CurveShape => ShapeKind::Curve,
+        Tool::DoubleCurve => ShapeKind::DoubleCurve,
+        Tool::Callout => ShapeKind::Callout,
+        _ => return None,
+    })
+}
+fn marker_kind(tool: Tool) -> Option<(MarkerKind, bool)> {
+    Some(match tool {
+        Tool::ArrowMarker => (MarkerKind::ArrowMarker, false),
+        Tool::ArrowMarkUp => (MarkerKind::ArrowUp, false),
+        Tool::ArrowMarkDown => (MarkerKind::ArrowDown, false),
+        Tool::Note => (MarkerKind::Note, true),
+        Tool::PriceNote => (MarkerKind::PriceNote, false),
+        Tool::Pin => (MarkerKind::Pin, false),
+        Tool::TableNote => (MarkerKind::Table, true),
+        Tool::Comment => (MarkerKind::Comment, true),
+        Tool::PriceLabel => (MarkerKind::PriceLabel, false),
+        Tool::Signpost => (MarkerKind::Signpost, true),
+        Tool::FlagMark => (MarkerKind::Flag, false),
+        Tool::ImageMark => (MarkerKind::Image, false),
+        Tool::PostMark => (MarkerKind::Post, true),
+        Tool::IdeaMark => (MarkerKind::Idea, true),
+        _ => return None,
+    })
+}
+fn draw_measure(plot_ui: &mut egui_plot::PlotUi, a: [f64; 2], b: [f64; 2]) {
+    let blue = egui::Color32::from_rgb(41, 98, 255);
+    let rect = vec![a, [b[0], a[1]], b, [a[0], b[1]]];
+    plot_ui.polygon(
+        egui_plot::Polygon::new(PlotPoints::from(rect))
+            .fill_color(egui::Color32::from_rgba_unmultiplied(41, 98, 255, 45))
+            .stroke(egui::Stroke::new(1.0, blue)),
+    );
+    // Cross arrows through the centre.
+    let cx = (a[0] + b[0]) / 2.0;
+    let cy = (a[1] + b[1]) / 2.0;
+    plot_ui.line(
+        Line::new(PlotPoints::from(vec![[cx, a[1]], [cx, b[1]]])).color(blue),
+    );
+    plot_ui.line(
+        Line::new(PlotPoints::from(vec![[a[0], cy], [b[0], cy]])).color(blue),
+    );
+    let change = b[1] - a[1];
+    let pct = if a[1] != 0.0 { change / a[1] * 100.0 } else { 0.0 };
+    let bars_n = (b[0] - a[0]).abs().round() as i64;
+    plot_ui.text(Text::new(
+        PlotPoint::new(cx, a[1].max(b[1])),
+        egui::RichText::new(format!(
+            "{} ({:.2}%) {}
+{} bars",
+            fmt_num(change.abs()),
+            pct.abs(),
+            fmt_num(change.abs()),
+            bars_n
+        ))
+        .color(egui::Color32::WHITE)
+        .background_color(blue)
+        .strong(),
+    ));
+}
+
 fn pattern_kind(tool: Tool) -> Option<PatternKind> {
     Some(match tool {
         Tool::Xabcd => PatternKind::Xabcd,
@@ -1112,12 +1309,22 @@ fn shift_drawings(drawings: &mut [Drawn], dx: f64) {
             | Drawn::GannBox(a, b)
             | Drawn::GannSquareFixed(a, b)
             | Drawn::GannSquare(a, b)
-            | Drawn::GannFan(a, b) => {
+            | Drawn::GannFan(a, b)
+            | Drawn::PositionForecast(a, b)
+            | Drawn::BarsPattern(a, b)
+            | Drawn::GhostFeed(a, b)
+            | Drawn::FixedRangeVp(a, b)
+            | Drawn::PriceRange(a, b)
+            | Drawn::DateRange(a, b)
+            | Drawn::DatePriceRange(a, b) => {
                 shift_pt(a, dx);
                 shift_pt(b, dx);
             }
+            Drawn::AnchoredVwap(at) | Drawn::AnchoredVp(at) => shift_pt(at, dx),
             Drawn::Crossline(at) | Drawn::Icon(at) => shift_pt(at, dx),
             Drawn::TextNote(at, _) => shift_pt(at, dx),
+            Drawn::Marker(at, _, _) => shift_pt(at, dx),
+            Drawn::Emoji(at, _) => shift_pt(at, dx),
             Drawn::Pitchfork(pts, _)
             | Drawn::ParallelChannel(pts)
             | Drawn::FlatTopBottom(pts)
@@ -1125,7 +1332,10 @@ fn shift_drawings(drawings: &mut [Drawn], dx: f64) {
             | Drawn::FibChannel(pts)
             | Drawn::TrendFibTime(pts)
             | Drawn::FibWedge(pts)
-            | Drawn::Pitchfan(pts) => {
+            | Drawn::Pitchfan(pts)
+            | Drawn::LongPosition(pts)
+            | Drawn::ShortPosition(pts)
+            | Drawn::Sector(pts) => {
                 for p in pts {
                     shift_pt(p, dx);
                 }
@@ -1135,7 +1345,10 @@ fn shift_drawings(drawings: &mut [Drawn], dx: f64) {
                     shift_pt(p, dx);
                 }
             }
-            Drawn::Brush(pts) | Drawn::Pattern(pts, _) => {
+            Drawn::Brush(pts)
+            | Drawn::Highlight(pts)
+            | Drawn::Pattern(pts, _)
+            | Drawn::Shape(pts, _) => {
                 for p in pts {
                     shift_pt(p, dx);
                 }
@@ -1659,16 +1872,17 @@ impl eframe::App for AppState {
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 // (icon, tooltip, tool, flyout group)
-                let groups: [(&str, &str, Tool, Option<&'static str>); 12] = [
+                let groups: [(&str, &str, Tool, Option<&'static str>); 13] = [
                     ("crosshair", "Cursor / Crosshair", Tool::Crosshair, Some("cursor")),
                     ("trend", "Trend line", Tool::TrendLine, Some("trend")),
                     ("hlines", "Horizontal / Vertical line", Tool::HLine, Some("lines")),
                     ("pitchfork", "Pitchfork / Rectangle", Tool::Pitchfork, Some("shapes")),
                     ("fib", "Fibonacci / Gann", Tool::Fib, Some("fib")),
                     ("pitchfork", "Patterns", Tool::Xabcd, Some("patterns")),
-                    ("brush", "Brush (freehand)", Tool::Brush, None),
-                    ("text", "Text", Tool::Text, None),
-                    ("smiley", "Icon marker", Tool::Icon, None),
+                    ("measure_bars", "Forecasting and measurement tools", Tool::LongPosition, Some("forecast")),
+                    ("brush", "Brushes / Arrows / Shapes", Tool::Brush, Some("brush")),
+                    ("text", "Text and notes", Tool::Text, Some("text")),
+                    ("smiley", "Icons", Tool::Icon, Some("icons")),
                     ("measure_bars", "Measure", Tool::Measure, None),
                     ("ruler", "Ruler (measure)", Tool::Measure, None),
                     ("zoom", "Zoom (drag a rectangle)", Tool::Zoom, None),
@@ -1710,6 +1924,56 @@ impl eframe::App for AppState {
                                     | Tool::InsidePitchfork
                             ))
                         || (i == 2 && matches!(self.tool, Tool::VLine | Tool::HRay | Tool::Crossline))
+                        || (i == 7
+                            && matches!(
+                                self.tool,
+                                Tool::Highlighter
+                                    | Tool::ArrowMarker
+                                    | Tool::Arrow
+                                    | Tool::ArrowMarkUp
+                                    | Tool::ArrowMarkDown
+                                    | Tool::RotatedRect
+                                    | Tool::PathShape
+                                    | Tool::CircleShape
+                                    | Tool::EllipseShape
+                                    | Tool::PolylineShape
+                                    | Tool::TriangleShape
+                                    | Tool::ArcShape
+                                    | Tool::CurveShape
+                                    | Tool::DoubleCurve
+                            ))
+                        || (i == 8
+                            && matches!(
+                                self.tool,
+                                Tool::Note
+                                    | Tool::PriceNote
+                                    | Tool::Pin
+                                    | Tool::TableNote
+                                    | Tool::Callout
+                                    | Tool::Comment
+                                    | Tool::PriceLabel
+                                    | Tool::Signpost
+                                    | Tool::FlagMark
+                                    | Tool::ImageMark
+                                    | Tool::PostMark
+                                    | Tool::IdeaMark
+                            ))
+                        || (i == 6
+                            && matches!(
+                                self.tool,
+                                Tool::LongPosition
+                                    | Tool::ShortPosition
+                                    | Tool::PositionForecast
+                                    | Tool::BarsPattern
+                                    | Tool::GhostFeed
+                                    | Tool::Sector
+                                    | Tool::AnchoredVwap
+                                    | Tool::FixedRangeVp
+                                    | Tool::AnchoredVp
+                                    | Tool::PriceRange
+                                    | Tool::DateRange
+                                    | Tool::DatePriceRange
+                            ))
                         || (i == 5
                             && matches!(
                                 self.tool,
@@ -1865,6 +2129,53 @@ impl eframe::App for AppState {
                     ("", "Time cycles", Tool::TimeCycles, ""),
                     ("", "Sine line", Tool::SineLine, ""),
                 ],
+                "forecast" => &[
+                    ("FORECASTING", "Long position", Tool::LongPosition, ""),
+                    ("", "Short position", Tool::ShortPosition, ""),
+                    ("", "Position forecast", Tool::PositionForecast, ""),
+                    ("", "Bars pattern", Tool::BarsPattern, ""),
+                    ("", "Ghost feed", Tool::GhostFeed, ""),
+                    ("", "Sector", Tool::Sector, ""),
+                    ("VOLUME-BASED", "Anchored VWAP", Tool::AnchoredVwap, ""),
+                    ("", "Fixed range volume profile", Tool::FixedRangeVp, ""),
+                    ("", "Anchored volume profile", Tool::AnchoredVp, ""),
+                    ("MEASURERS", "Price range", Tool::PriceRange, ""),
+                    ("", "Date range", Tool::DateRange, ""),
+                    ("", "Date and price range", Tool::DatePriceRange, ""),
+                ],
+                "brush" => &[
+                    ("BRUSHES", "Brush", Tool::Brush, ""),
+                    ("", "Highlighter", Tool::Highlighter, ""),
+                    ("ARROWS", "Arrow marker", Tool::ArrowMarker, ""),
+                    ("", "Arrow", Tool::Arrow, ""),
+                    ("", "Arrow mark up", Tool::ArrowMarkUp, ""),
+                    ("", "Arrow mark down", Tool::ArrowMarkDown, ""),
+                    ("SHAPES", "Rectangle", Tool::Rectangle, "Alt + Shift + R"),
+                    ("", "Rotated rectangle", Tool::RotatedRect, ""),
+                    ("", "Path", Tool::PathShape, ""),
+                    ("", "Circle", Tool::CircleShape, ""),
+                    ("", "Ellipse", Tool::EllipseShape, ""),
+                    ("", "Polyline", Tool::PolylineShape, ""),
+                    ("", "Triangle", Tool::TriangleShape, ""),
+                    ("", "Arc", Tool::ArcShape, ""),
+                    ("", "Curve", Tool::CurveShape, ""),
+                    ("", "Double curve", Tool::DoubleCurve, ""),
+                ],
+                "text" => &[
+                    ("TEXT AND NOTES", "Text", Tool::Text, ""),
+                    ("", "Note", Tool::Note, ""),
+                    ("", "Price note", Tool::PriceNote, ""),
+                    ("", "Pin", Tool::Pin, ""),
+                    ("", "Table", Tool::TableNote, ""),
+                    ("", "Callout", Tool::Callout, ""),
+                    ("", "Comment", Tool::Comment, ""),
+                    ("", "Price label", Tool::PriceLabel, ""),
+                    ("", "Signpost", Tool::Signpost, ""),
+                    ("", "Flag mark", Tool::FlagMark, ""),
+                    ("CONTENT", "Image", Tool::ImageMark, ""),
+                    ("", "Post", Tool::PostMark, ""),
+                    ("", "Idea", Tool::IdeaMark, ""),
+                ],
                 "lines" => &[
                     ("", "Horizontal line", Tool::HLine, "Alt + H"),
                     ("", "Horizontal ray", Tool::HRay, "Alt + J"),
@@ -1889,8 +2200,8 @@ impl eframe::App for AppState {
                         .rounding(6.0)
                         .inner_margin(6.0)
                         .show(ui, |ui| {
-                            ui.set_min_width(if group == "trend" || group == "fib" || group == "patterns" { 340.0 } else { 250.0 });
-                            if group == "trend" || group == "fib" || group == "patterns" {
+                            ui.set_min_width(if group == "trend" || group == "fib" || group == "patterns" || group == "forecast" || group == "brush" || group == "text" || group == "icons" { 340.0 } else { 250.0 });
+                            if group == "trend" || group == "fib" || group == "patterns" || group == "forecast" || group == "brush" || group == "text" || group == "icons" {
                                 ui.set_min_height(560.0);
                             }
                             ui.spacing_mut().item_spacing.y = 1.0;
@@ -1898,6 +2209,109 @@ impl eframe::App for AppState {
                             egui::ScrollArea::vertical()
                                 .max_height(920.0)
                                 .show(ui, |ui| {
+                                    if group == "icons" {
+                                        // Category row (like TradingView).
+                                        let cats = ["😀", "🦄", "🍔", "🏀", "🚀", "💡", "❤", "🚩"];
+                                        ui.horizontal(|ui| {
+                                            for (i, c) in cats.iter().enumerate() {
+                                                if ui
+                                                    .selectable_label(
+                                                        self.icon_category == i,
+                                                        egui::RichText::new(*c).size(18.0),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.icon_category = i;
+                                                }
+                                            }
+                                        });
+                                        ui.separator();
+                                        let emojis: &[&str] = match self.icon_tab {
+                                            1 => &[
+                                                "🚀🌕", "📈🔥", "🐂💪", "🐻📉", "💎🙌", "🎯💰",
+                                                "⚡📊", "🏆🥇", "🔥🔥", "💸💸", "🧲💵", "🌋📈",
+                                            ],
+                                            2 => &[
+                                                "★", "☆", "▲", "▼", "●", "◆", "■", "♥",
+                                                "⚑", "✚", "✖", "✔", "➜", "⬆", "⬇", "⬅",
+                                                "➡", "⬢", "⬣", "✦", "☀", "☾", "⚡", "♞",
+                                            ],
+                                            _ => match self.icon_category {
+                                                1 => &["🦄","🐂","🐻","🐋","🦅","🐺","🦁","🐯","🐸","🐵","🦉","🐢","🦈","🐙","🦋","🐝"],
+                                                2 => &["🍔","🍕","🍣","🍺","☕","🍎","🍇","🍓","🧀","🍦","🍩","🌮","🍜","🥑","🍉","🍒"],
+                                                3 => &["🏀","⚽","🎾","🏈","⚾","🏆","🥇","🎯","🏋","🚴","🏊","⛳","🎣","🏄","🥊","🎮"],
+                                                4 => &["🚀","✈","🚗","🚢","🚁","🛸","🚂","🏍","🚲","⛵","🛰","🌕","⭐","☄","🌍","🔭"],
+                                                5 => &["💡","🔥","⚡","💎","🔑","🧲","🔔","📣","🎁","🧠","👀","✋","👍","👎","👏","🙏"],
+                                                6 => &["❤","🧡","💛","💚","💙","💜","🖤","🤍","💔","💖","💯","💢","💥","💫","💦","💨"],
+                                                7 => &["🚩","🏁","🏳","🏴","⚑","🎌","🏴‍☠","🚨","⚠","⛔","🚫","✅","❌","❓","❗","🔴"],
+                                                _ => &[
+                                                    "😀","😁","😂","🤣","😊","😍","😘","😎",
+                                                    "🤔","😐","😴","🤯","😱","😡","🥳","😇",
+                                                    "🙂","😉","😋","😜","🤪","😏","😒","🙄",
+                                                    "😬","🤥","😌","😔","😪","🤤","😷","🤒",
+                                                    "👽","🤖","💀","👻","🎃","😺","😻","🙀",
+                                                ],
+                                            },
+                                        };
+                                        ui.label(
+                                            egui::RichText::new(match self.icon_tab {
+                                                1 => "STICKERS",
+                                                2 => "ICONS",
+                                                _ => "SMILES & PEOPLE",
+                                            })
+                                            .small()
+                                            .color(egui::Color32::from_rgb(150, 150, 150)),
+                                        );
+                                        egui::Grid::new("icon_grid")
+                                            .num_columns(8)
+                                            .spacing([4.0, 4.0])
+                                            .show(ui, |ui| {
+                                                for (i, e) in emojis.iter().enumerate() {
+                                                    if ui
+                                                        .button(
+                                                            egui::RichText::new(*e).size(20.0),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.selected_emoji =
+                                                            e.to_string();
+                                                        self.tool = Tool::Icon;
+                                                        self.flyout = None;
+                                                    }
+                                                    if (i + 1) % 8 == 0 {
+                                                        ui.end_row();
+                                                    }
+                                                }
+                                            });
+                                        ui.separator();
+                                        // Bottom tabs, exactly like TradingView.
+                                        ui.horizontal(|ui| {
+                                            for (i, name) in
+                                                ["Emojis", "Stickers", "Icons"]
+                                                    .iter()
+                                                    .enumerate()
+                                            {
+                                                let label = if self.icon_tab == i {
+                                                    egui::RichText::new(*name)
+                                                        .color(egui::Color32::from_rgb(
+                                                            41, 98, 255,
+                                                        ))
+                                                        .strong()
+                                                } else {
+                                                    egui::RichText::new(*name)
+                                                };
+                                                if ui
+                                                    .selectable_label(
+                                                        self.icon_tab == i,
+                                                        label,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.icon_tab = i;
+                                                }
+                                            }
+                                        });
+                                    }
                                     for (section, label, tool, shortcut) in items {
                                         if !section.is_empty() {
                                             ui.add_space(4.0);
@@ -1952,8 +2366,18 @@ impl eframe::App for AppState {
                     ui.text_edit_singleline(&mut self.text_input);
                     ui.horizontal(|ui| {
                         if ui.button("Add").clicked() && !self.text_input.trim().is_empty() {
-                            self.drawings
-                                .push(Drawn::TextNote(at, self.text_input.trim().to_string()));
+                            if let Some(kind) = self.text_popup_marker.take() {
+                                self.drawings.push(Drawn::Marker(
+                                    at,
+                                    kind,
+                                    self.text_input.trim().to_string(),
+                                ));
+                            } else {
+                                self.drawings.push(Drawn::TextNote(
+                                    at,
+                                    self.text_input.trim().to_string(),
+                                ));
+                            }
                             self.text_input.clear();
                             self.text_popup = None;
                         }
@@ -2856,6 +3280,8 @@ impl AppState {
         let show_donchian = self.show_donchian;
         let show_pivots = self.show_pivots;
         let drawings = &self.drawings;
+        let selected_emoji = self.selected_emoji.clone();
+        let pending_measure = self.pending_measure;
 
         let highs = self.highs();
         let lows = self.lows();
@@ -3620,6 +4046,522 @@ impl AppState {
                                 }
                             }
                         }
+                        Drawn::LongPosition(pts) | Drawn::ShortPosition(pts) => {
+                            let long = matches!(d, Drawn::LongPosition(_));
+                            let [entry, target, stop] = *pts;
+                            let x2 = entry[0] + 30.0;
+                            let (profit_y, loss_y) = (target[1], stop[1]);
+                            // Profit zone (green) and loss zone (red).
+                            for (y1, y2, col) in [
+                                (entry[1], profit_y, egui::Color32::from_rgba_unmultiplied(38, 166, 154, 70)),
+                                (entry[1], loss_y, egui::Color32::from_rgba_unmultiplied(239, 83, 80, 70)),
+                            ] {
+                                let rect = vec![
+                                    [entry[0], y1],
+                                    [x2, y1],
+                                    [x2, y2],
+                                    [entry[0], y2],
+                                ];
+                                plot_ui.polygon(
+                                    egui_plot::Polygon::new(PlotPoints::from(rect))
+                                        .fill_color(col)
+                                        .stroke(egui::Stroke::new(1.0, col)),
+                                );
+                            }
+                            let reward = (profit_y - entry[1]).abs();
+                            let risk = (entry[1] - loss_y).abs().max(1e-9);
+                            let pct = |y: f64| {
+                                (y - entry[1]) / entry[1] * 100.0
+                            };
+                            plot_ui.text(Text::new(
+                                PlotPoint::new(entry[0], profit_y),
+                                egui::RichText::new(format!(
+                                    "Target {:.0} ({:+.2}%)  R:R {:.2}",
+                                    profit_y,
+                                    pct(profit_y),
+                                    reward / risk
+                                ))
+                                .color(egui::Color32::from_rgb(38, 166, 154))
+                                .strong(),
+                            ));
+                            plot_ui.text(Text::new(
+                                PlotPoint::new(entry[0], entry[1]),
+                                egui::RichText::new(format!(
+                                    "{} entry {:.0}",
+                                    if long { "Long" } else { "Short" },
+                                    entry[1]
+                                ))
+                                .strong(),
+                            ));
+                            plot_ui.text(Text::new(
+                                PlotPoint::new(entry[0], loss_y),
+                                egui::RichText::new(format!(
+                                    "Stop {:.0} ({:+.2}%)",
+                                    loss_y,
+                                    pct(loss_y)
+                                ))
+                                .color(egui::Color32::from_rgb(239, 83, 80))
+                                .strong(),
+                            ));
+                        }
+                        Drawn::PositionForecast(a, b) => {
+                            let col = egui::Color32::from_rgb(120, 140, 240);
+                            plot_ui.line(
+                                Line::new(PlotPoints::from(vec![*a, *b]))
+                                    .color(col)
+                                    .width(1.4),
+                            );
+                            // Forecast cone widening past the target point.
+                            let dx = (b[0] - a[0]).max(1.0);
+                            let spread = (b[1] - a[1]).abs() * 0.35 + 1.0;
+                            for sgn in [1.0, -1.0] {
+                                plot_ui.line(
+                                    Line::new(PlotPoints::from(vec![
+                                        *b,
+                                        [b[0] + dx * 0.6, b[1] + sgn * spread],
+                                    ]))
+                                    .color(egui::Color32::from_rgba_unmultiplied(
+                                        120, 140, 240, 140,
+                                    )),
+                                );
+                            }
+                            let pct = (b[1] - a[1]) / a[1] * 100.0;
+                            plot_ui.text(Text::new(
+                                PlotPoint::new(b[0], b[1]),
+                                egui::RichText::new(format!(
+                                    "Forecast {:.0} ({:+.2}%, {:.0} bars)",
+                                    b[1],
+                                    pct,
+                                    b[0] - a[0]
+                                ))
+                                .color(col)
+                                .strong(),
+                            ));
+                        }
+                        Drawn::BarsPattern(a, b) => {
+                            // Ghost-copy the selected bars' closes after the range.
+                            let i1 = (a[0].round() as i64).clamp(0, bars.len() as i64 - 1) as usize;
+                            let i2 = (b[0].round() as i64).clamp(0, bars.len() as i64 - 1) as usize;
+                            let (lo, hi) = (i1.min(i2), i1.max(i2));
+                            if hi > lo && !bars.is_empty() {
+                                let base = bars[hi].close;
+                                let ghost: Vec<[f64; 2]> = (lo..=hi)
+                                    .map(|i| {
+                                        [
+                                            hi as f64 + (i - lo) as f64,
+                                            base + (bars[i].close - bars[lo].close),
+                                        ]
+                                    })
+                                    .collect();
+                                plot_ui.line(
+                                    Line::new(PlotPoints::from(ghost))
+                                        .color(egui::Color32::from_rgba_unmultiplied(
+                                            160, 120, 220, 200,
+                                        ))
+                                        .width(1.4),
+                                );
+                                plot_ui.text(Text::new(
+                                    PlotPoint::new(hi as f64, base),
+                                    egui::RichText::new("Bars pattern")
+                                        .color(egui::Color32::from_rgb(160, 120, 220)),
+                                ));
+                            }
+                        }
+                        Drawn::GhostFeed(a, b) => {
+                            // Deterministic simulated path from anchor to target.
+                            let steps = 60;
+                            let path: Vec<[f64; 2]> = (0..=steps)
+                                .map(|i| {
+                                    let t = i as f64 / steps as f64;
+                                    let x = a[0] + (b[0] - a[0]) * t;
+                                    let trend = a[1] + (b[1] - a[1]) * t;
+                                    let wiggle = ((t * 21.0).sin() * 0.6
+                                        + (t * 47.0).sin() * 0.4)
+                                        * (b[1] - a[1]).abs()
+                                        * 0.08
+                                        * (1.0 - t);
+                                    [x, trend + wiggle]
+                                })
+                                .collect();
+                            plot_ui.line(
+                                Line::new(PlotPoints::from(path))
+                                    .color(egui::Color32::from_rgba_unmultiplied(
+                                        150, 150, 170, 220,
+                                    ))
+                                    .width(1.3),
+                            );
+                            plot_ui.text(Text::new(
+                                PlotPoint::new(b[0], b[1]),
+                                egui::RichText::new("Ghost feed")
+                                    .color(egui::Color32::from_rgb(150, 150, 170)),
+                            ));
+                        }
+                        Drawn::Sector(pts) => {
+                            let [center, p1, p2] = *pts;
+                            let col = egui::Color32::from_rgb(90, 180, 160);
+                            let radius = ((p1[0] - center[0]).powi(2)
+                                + (p1[1] - center[1]).powi(2))
+                            .sqrt();
+                            let a1 = (p1[1] - center[1]).atan2(p1[0] - center[0]);
+                            let a2 = (p2[1] - center[1]).atan2(p2[0] - center[0]);
+                            let mut fan = vec![center];
+                            for i in 0..=40 {
+                                let ang = a1 + (a2 - a1) * i as f64 / 40.0;
+                                fan.push([
+                                    center[0] + radius * ang.cos(),
+                                    center[1] + radius * ang.sin(),
+                                ]);
+                            }
+                            plot_ui.polygon(
+                                egui_plot::Polygon::new(PlotPoints::from(fan))
+                                    .fill_color(egui::Color32::from_rgba_unmultiplied(
+                                        90, 180, 160, 60,
+                                    ))
+                                    .stroke(egui::Stroke::new(1.2, col)),
+                            );
+                        }
+                        Drawn::AnchoredVwap(anchor) => {
+                            let i0 = (anchor[0].round() as i64)
+                                .clamp(0, bars.len() as i64 - 1)
+                                as usize;
+                            let mut cum_pv = 0.0;
+                            let mut cum_v = 0.0;
+                            let mut pts = Vec::new();
+                            for (i, bar) in bars.iter().enumerate().skip(i0) {
+                                let typical = (bar.high + bar.low + bar.close) / 3.0;
+                                cum_pv += typical * bar.volume;
+                                cum_v += bar.volume;
+                                if cum_v > 0.0 {
+                                    pts.push([i as f64, cum_pv / cum_v]);
+                                }
+                            }
+                            plot_ui.line(
+                                Line::new(PlotPoints::from(pts))
+                                    .color(egui::Color32::from_rgb(240, 180, 60))
+                                    .width(1.4),
+                            );
+                            plot_ui.vline(
+                                egui_plot::VLine::new(anchor[0])
+                                    .color(egui::Color32::from_rgba_unmultiplied(
+                                        240, 180, 60, 120,
+                                    )),
+                            );
+                        }
+                        Drawn::FixedRangeVp(a, _) | Drawn::AnchoredVp(a) => {
+                            let (i1, i2) = if let Drawn::FixedRangeVp(_, bb) = d {
+                                (
+                                    (a[0].round() as i64).clamp(0, bars.len() as i64 - 1)
+                                        as usize,
+                                    (bb[0].round() as i64).clamp(0, bars.len() as i64 - 1)
+                                        as usize,
+                                )
+                            } else {
+                                (
+                                    (a[0].round() as i64).clamp(0, bars.len() as i64 - 1)
+                                        as usize,
+                                    bars.len().saturating_sub(1),
+                                )
+                            };
+                            let (lo_i, hi_i) = (i1.min(i2), i1.max(i2));
+                            if hi_i >= lo_i && !bars.is_empty() {
+                                let slice = &bars[lo_i..=hi_i];
+                                let pmin = slice
+                                    .iter()
+                                    .map(|x| x.low)
+                                    .fold(f64::MAX, f64::min);
+                                let pmax = slice
+                                    .iter()
+                                    .map(|x| x.high)
+                                    .fold(f64::MIN, f64::max);
+                                let bins = 24usize;
+                                let mut vol = vec![0.0f64; bins];
+                                for bar in slice {
+                                    let t = if pmax > pmin {
+                                        ((bar.close - pmin) / (pmax - pmin)
+                                            * bins as f64)
+                                            as usize
+                                    } else {
+                                        0
+                                    };
+                                    vol[t.min(bins - 1)] += bar.volume;
+                                }
+                                let vmax = vol.iter().cloned().fold(0.0f64, f64::max);
+                                let poc = vol
+                                    .iter()
+                                    .enumerate()
+                                    .max_by(|x, y| x.1.partial_cmp(y.1).unwrap())
+                                    .map(|(i, _)| i)
+                                    .unwrap_or(0);
+                                let width = ((hi_i - lo_i) as f64 * 0.35).max(4.0);
+                                for (i, v) in vol.iter().enumerate() {
+                                    if *v <= 0.0 || vmax <= 0.0 {
+                                        continue;
+                                    }
+                                    let y1 = pmin + (pmax - pmin) * i as f64 / bins as f64;
+                                    let y2 = pmin
+                                        + (pmax - pmin) * (i + 1) as f64 / bins as f64;
+                                    let w = width * v / vmax;
+                                    let col = if i == poc {
+                                        egui::Color32::from_rgba_unmultiplied(
+                                            240, 120, 60, 200,
+                                        )
+                                    } else {
+                                        egui::Color32::from_rgba_unmultiplied(
+                                            90, 140, 220, 140,
+                                        )
+                                    };
+                                    let rect = vec![
+                                        [lo_i as f64, y1],
+                                        [lo_i as f64 + w, y1],
+                                        [lo_i as f64 + w, y2],
+                                        [lo_i as f64, y2],
+                                    ];
+                                    plot_ui.polygon(
+                                        egui_plot::Polygon::new(PlotPoints::from(rect))
+                                            .fill_color(col)
+                                            .stroke(egui::Stroke::new(0.5, col)),
+                                    );
+                                }
+                            }
+                        }
+                        Drawn::PriceRange(a, b)
+                        | Drawn::DateRange(a, b)
+                        | Drawn::DatePriceRange(a, b) => {
+                            let col = egui::Color32::from_rgb(200, 200, 210);
+                            plot_ui.line(
+                                Line::new(PlotPoints::from(vec![*a, [a[0], b[1]], *b]))
+                                    .color(col),
+                            );
+                            let label = match d {
+                                Drawn::PriceRange(_, _) => format!(
+                                    "{:.0} ({:+.2}%)",
+                                    b[1] - a[1],
+                                    (b[1] - a[1]) / a[1] * 100.0
+                                ),
+                                Drawn::DateRange(_, _) => {
+                                    format!("{:.0} bars", (b[0] - a[0]).abs())
+                                }
+                                _ => format!(
+                                    "{:.0} bars, {:.0} ({:+.2}%)",
+                                    (b[0] - a[0]).abs(),
+                                    b[1] - a[1],
+                                    (b[1] - a[1]) / a[1] * 100.0
+                                ),
+                            };
+                            plot_ui.text(Text::new(
+                                PlotPoint::new(b[0], b[1]),
+                                egui::RichText::new(label).color(col).strong(),
+                            ));
+                        }
+                        Drawn::Highlight(pts) => {
+                            plot_ui.line(
+                                Line::new(PlotPoints::from(pts.clone()))
+                                    .color(egui::Color32::from_rgba_unmultiplied(
+                                        250, 220, 60, 110,
+                                    ))
+                                    .width(9.0),
+                            );
+                        }
+                        Drawn::Shape(pts, kind) => {
+                            let col = egui::Color32::from_rgb(90, 170, 250);
+                            match kind {
+                                ShapeKind::Arrow => {
+                                    if pts.len() >= 2 {
+                                        plot_ui.line(
+                                            Line::new(PlotPoints::from(pts.clone()))
+                                                .color(col)
+                                                .width(1.6),
+                                        );
+                                        let (a, b) = (pts[0], pts[1]);
+                                        let ang = (b[1] - a[1]).atan2(b[0] - a[0]);
+                                        let len = ((b[0] - a[0]).powi(2)
+                                            + (b[1] - a[1]).powi(2))
+                                        .sqrt()
+                                            * 0.18;
+                                        for da in [2.7, -2.7] {
+                                            plot_ui.line(
+                                                Line::new(PlotPoints::from(vec![
+                                                    b,
+                                                    [
+                                                        b[0] + len * (ang + da).cos(),
+                                                        b[1] + len * (ang + da).sin(),
+                                                    ],
+                                                ]))
+                                                .color(col)
+                                                .width(1.6),
+                                            );
+                                        }
+                                    }
+                                }
+                                ShapeKind::Circle | ShapeKind::Ellipse => {
+                                    if pts.len() >= 2 {
+                                        let (a, b) = (pts[0], pts[1]);
+                                        let rx = (b[0] - a[0]).abs();
+                                        let ry = if *kind == ShapeKind::Circle {
+                                            rx * (a[1].abs() * 0.01).max(1.0)
+                                        } else {
+                                            (b[1] - a[1]).abs()
+                                        };
+                                        let ring: Vec<[f64; 2]> = (0..=72)
+                                            .map(|i| {
+                                                let t = i as f64 / 72.0
+                                                    * std::f64::consts::TAU;
+                                                [a[0] + rx * t.cos(), a[1] + ry * t.sin()]
+                                            })
+                                            .collect();
+                                        plot_ui.line(
+                                            Line::new(PlotPoints::from(ring)).color(col),
+                                        );
+                                    }
+                                }
+                                ShapeKind::RotatedRect => {
+                                    if pts.len() >= 3 {
+                                        let (a, b, c) = (pts[0], pts[1], pts[2]);
+                                        let d = [a[0] + (c[0] - b[0]), a[1] + (c[1] - b[1])];
+                                        plot_ui.line(
+                                            Line::new(PlotPoints::from(vec![
+                                                a, b, c, d, a,
+                                            ]))
+                                            .color(col),
+                                        );
+                                    }
+                                }
+                                ShapeKind::Triangle => {
+                                    if pts.len() >= 3 {
+                                        let mut p = pts.clone();
+                                        p.push(pts[0]);
+                                        plot_ui.polygon(
+                                            egui_plot::Polygon::new(PlotPoints::from(p))
+                                                .fill_color(
+                                                    egui::Color32::from_rgba_unmultiplied(
+                                                        90, 170, 250, 50,
+                                                    ),
+                                                )
+                                                .stroke(egui::Stroke::new(1.2, col)),
+                                        );
+                                    }
+                                }
+                                ShapeKind::Arc | ShapeKind::Curve => {
+                                    if pts.len() >= 3 {
+                                        // Quadratic bezier a -> control b -> c.
+                                        let curve: Vec<[f64; 2]> = (0..=48)
+                                            .map(|i| {
+                                                let t = i as f64 / 48.0;
+                                                let u = 1.0 - t;
+                                                [
+                                                    u * u * pts[0][0]
+                                                        + 2.0 * u * t * pts[1][0]
+                                                        + t * t * pts[2][0],
+                                                    u * u * pts[0][1]
+                                                        + 2.0 * u * t * pts[1][1]
+                                                        + t * t * pts[2][1],
+                                                ]
+                                            })
+                                            .collect();
+                                        plot_ui.line(
+                                            Line::new(PlotPoints::from(curve)).color(col),
+                                        );
+                                    }
+                                }
+                                ShapeKind::DoubleCurve => {
+                                    if pts.len() >= 4 {
+                                        // Cubic bezier a, controls b/c, end d.
+                                        let curve: Vec<[f64; 2]> = (0..=64)
+                                            .map(|i| {
+                                                let t = i as f64 / 64.0;
+                                                let u = 1.0 - t;
+                                                [
+                                                    u.powi(3) * pts[0][0]
+                                                        + 3.0 * u * u * t * pts[1][0]
+                                                        + 3.0 * u * t * t * pts[2][0]
+                                                        + t.powi(3) * pts[3][0],
+                                                    u.powi(3) * pts[0][1]
+                                                        + 3.0 * u * u * t * pts[1][1]
+                                                        + 3.0 * u * t * t * pts[2][1]
+                                                        + t.powi(3) * pts[3][1],
+                                                ]
+                                            })
+                                            .collect();
+                                        plot_ui.line(
+                                            Line::new(PlotPoints::from(curve)).color(col),
+                                        );
+                                    }
+                                }
+                                ShapeKind::Callout => {
+                                    if pts.len() >= 2 {
+                                        plot_ui.line(
+                                            Line::new(PlotPoints::from(pts.clone()))
+                                                .color(col),
+                                        );
+                                        plot_ui.text(Text::new(
+                                            PlotPoint::new(pts[1][0], pts[1][1]),
+                                            egui::RichText::new("Callout").color(col),
+                                        ));
+                                    }
+                                }
+                                ShapeKind::Path | ShapeKind::Polyline => {
+                                    plot_ui.line(
+                                        Line::new(PlotPoints::from(pts.clone()))
+                                            .color(col)
+                                            .width(1.4),
+                                    );
+                                }
+                            }
+                        }
+                        Drawn::Marker(at, kind, text) => {
+                            let (glyph, col) = match kind {
+                                MarkerKind::ArrowMarker => {
+                                    (">", egui::Color32::from_rgb(90, 170, 250))
+                                }
+                                MarkerKind::ArrowUp => {
+                                    ("^", egui::Color32::from_rgb(38, 166, 154))
+                                }
+                                MarkerKind::ArrowDown => {
+                                    ("v", egui::Color32::from_rgb(239, 83, 80))
+                                }
+                                MarkerKind::Pin => {
+                                    ("P", egui::Color32::from_rgb(240, 120, 60))
+                                }
+                                MarkerKind::Flag => {
+                                    ("F", egui::Color32::from_rgb(240, 120, 60))
+                                }
+                                MarkerKind::Idea => {
+                                    ("!", egui::Color32::from_rgb(250, 200, 60))
+                                }
+                                MarkerKind::Image => {
+                                    ("IMG", egui::Color32::from_rgb(150, 150, 170))
+                                }
+                                MarkerKind::Post => {
+                                    ("X", egui::Color32::from_rgb(150, 150, 170))
+                                }
+                                _ => ("", egui::Color32::from_rgb(220, 220, 230)),
+                            };
+                            let label = match kind {
+                                MarkerKind::PriceNote | MarkerKind::PriceLabel => {
+                                    format!("{:.0}", at[1])
+                                }
+                                MarkerKind::Table => {
+                                    if text.is_empty() {
+                                        "Table".to_string()
+                                    } else {
+                                        text.clone()
+                                    }
+                                }
+                                _ => {
+                                    if glyph.is_empty() {
+                                        text.clone()
+                                    } else if text.is_empty() {
+                                        glyph.to_string()
+                                    } else {
+                                        format!("{} {}", glyph, text)
+                                    }
+                                }
+                            };
+                            plot_ui.text(Text::new(
+                                PlotPoint::new(at[0], at[1]),
+                                egui::RichText::new(label).color(col).strong().size(15.0),
+                            ));
+                        }
                         Drawn::Brush(pts) => {
                             if pts.len() > 1 {
                                 plot_ui.line(
@@ -3637,23 +4579,18 @@ impl AppState {
                                     .color(DRAW_COLOR),
                             ));
                         }
+                        Drawn::Emoji(at, glyph) => {
+                            plot_ui.text(Text::new(
+                                PlotPoint::new(at[0], at[1]),
+                                egui::RichText::new(glyph.clone()).size(22.0),
+                            ));
+                        }
                         Drawn::Icon(at) => {
                             icon_positions_ref
                                 .push(plot_ui.screen_from_plot(PlotPoint::new(at[0], at[1])));
                         }
                         Drawn::Measure(a, b) => {
-                            plot_ui.line(
-                                Line::new(PlotPoints::from(vec![*a, *b]))
-                                    .color(egui::Color32::from_rgb(250, 150, 60))
-                                    .width(1.4),
-                            );
-                            let pct = if a[1] != 0.0 { (b[1] - a[1]) / a[1] * 100.0 } else { 0.0 };
-                            let bars_n = (b[0] - a[0]).abs().round() as i64;
-                            plot_ui.text(Text::new(
-                                PlotPoint::new((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0),
-                                egui::RichText::new(format!("{:+.2}% · {} bars", pct, bars_n))
-                                    .color(egui::Color32::from_rgb(250, 150, 60)),
-                            ));
+                            draw_measure(plot_ui, *a, *b);
                         }
                     }
                 }
@@ -3726,7 +4663,14 @@ impl AppState {
                         | Tool::GannBox
                         | Tool::GannSquareFixed
                         | Tool::GannSquare
-                        | Tool::GannFan => {
+                        | Tool::GannFan
+                        | Tool::PositionForecast
+                        | Tool::BarsPattern
+                        | Tool::GhostFeed
+                        | Tool::FixedRangeVp
+                        | Tool::PriceRange
+                        | Tool::DateRange
+                        | Tool::DatePriceRange => {
                             if let Some(start) = pending {
                                 plot_ui.line(
                                     Line::new(PlotPoints::from(vec![start, snapped]))
@@ -3759,7 +4703,21 @@ impl AppState {
                         | Tool::ElliottTripleCombo
                         | Tool::CyclicLines
                         | Tool::TimeCycles
-                        | Tool::SineLine => {
+                        | Tool::SineLine
+                        | Tool::LongPosition
+                        | Tool::ShortPosition
+                        | Tool::Sector
+                        | Tool::Arrow
+                        | Tool::RotatedRect
+                        | Tool::PathShape
+                        | Tool::CircleShape
+                        | Tool::EllipseShape
+                        | Tool::PolylineShape
+                        | Tool::TriangleShape
+                        | Tool::ArcShape
+                        | Tool::CurveShape
+                        | Tool::DoubleCurve
+                        | Tool::Callout => {
                             let mut pts = pending_points.clone();
                             pts.push(snapped);
                             if pts.len() > 1 {
@@ -3769,7 +4727,10 @@ impl AppState {
                                 );
                             }
                         }
-                        Tool::Brush => {
+                        _ if pending_measure.is_some() => {
+                            draw_measure(plot_ui, pending_measure.unwrap(), snapped);
+                        }
+                        Tool::Brush | Tool::Highlighter => {
                             if brush_current.len() > 1 {
                                 plot_ui.line(
                                     Line::new(PlotPoints::from(brush_current.clone()))
@@ -3806,7 +4767,7 @@ impl AppState {
                             )
                         });
                         match tool {
-                            Tool::Brush => {
+                            Tool::Brush | Tool::Highlighter => {
                                 if pressed {
                                     brush_current.clear();
                                     brush_current.push(snapped);
@@ -3819,7 +4780,11 @@ impl AppState {
                                     }
                                 }
                                 if released && brush_current.len() > 1 {
-                                    action = Some(DrawAction::AddBrush(brush_current.clone()));
+                                    action = Some(if tool == Tool::Highlighter {
+                                        DrawAction::AddHighlight(brush_current.clone())
+                                    } else {
+                                        DrawAction::AddBrush(brush_current.clone())
+                                    });
                                     brush_current.clear();
                                 }
                             }
@@ -3839,7 +4804,13 @@ impl AppState {
                             }
                             _ => {
                                 if clicked {
-                                    match tool {
+                                    let shift = plot_ui
+                                        .ctx()
+                                        .input(|i| i.modifiers.shift);
+                                    if shift || tool == Tool::Measure {
+                                        action =
+                                            Some(DrawAction::MeasureClick(snapped));
+                                    } else { match tool {
                                         Tool::HLine => {
                                             action = Some(DrawAction::AddHLine(snapped[1]))
                                         }
@@ -3895,14 +4866,59 @@ impl AppState {
                                         | Tool::ElliottTripleCombo
                                         | Tool::CyclicLines
                                         | Tool::TimeCycles
-                                        | Tool::SineLine => {
+                                        | Tool::SineLine
+                                        | Tool::LongPosition
+                                        | Tool::ShortPosition
+                                        | Tool::PositionForecast
+                                        | Tool::BarsPattern
+                                        | Tool::GhostFeed
+                                        | Tool::Sector
+                                        | Tool::AnchoredVwap
+                                        | Tool::FixedRangeVp
+                                        | Tool::AnchoredVp
+                                        | Tool::PriceRange
+                                        | Tool::DateRange
+                                        | Tool::DatePriceRange
+                                        | Tool::Arrow
+                                        | Tool::RotatedRect
+                                        | Tool::PathShape
+                                        | Tool::CircleShape
+                                        | Tool::EllipseShape
+                                        | Tool::PolylineShape
+                                        | Tool::TriangleShape
+                                        | Tool::ArcShape
+                                        | Tool::CurveShape
+                                        | Tool::DoubleCurve
+                                        | Tool::Callout => {
                                             action = Some(DrawAction::Click(snapped))
                                         }
                                         Tool::Text => {
                                             action = Some(DrawAction::PlaceText(snapped))
                                         }
+                                        Tool::ArrowMarker
+                                        | Tool::ArrowMarkUp
+                                        | Tool::ArrowMarkDown
+                                        | Tool::Note
+                                        | Tool::PriceNote
+                                        | Tool::Pin
+                                        | Tool::TableNote
+                                        | Tool::Comment
+                                        | Tool::PriceLabel
+                                        | Tool::Signpost
+                                        | Tool::FlagMark
+                                        | Tool::ImageMark
+                                        | Tool::PostMark
+                                        | Tool::IdeaMark => {
+                                            if let Some((kind, needs_text)) =
+                                                marker_kind(tool)
+                                            {
+                                                action = Some(DrawAction::PlaceMarker(
+                                                    snapped, kind, needs_text,
+                                                ));
+                                            }
+                                        }
                                         Tool::Icon => {
-                                            action = Some(DrawAction::PlaceIcon(snapped))
+                                            action = Some(DrawAction::PlaceIcon(snapped, selected_emoji.clone()))
                                         }
                                         Tool::Eraser => {
                                             let b = plot_ui.plot_bounds();
@@ -3913,6 +4929,7 @@ impl AppState {
                                             ));
                                         }
                                         _ => {}
+                                    }
                                     }
                                 }
                             }
@@ -3999,10 +5016,24 @@ impl AppState {
             Some(DrawAction::AddHLine(y)) => self.drawings.push(Drawn::HLine(y)),
             Some(DrawAction::AddVLine(x)) => self.drawings.push(Drawn::VLine(x)),
             Some(DrawAction::AddBrush(pts)) => self.drawings.push(Drawn::Brush(pts)),
+            Some(DrawAction::AddHighlight(pts)) => {
+                self.drawings.push(Drawn::Highlight(pts))
+            }
+            Some(DrawAction::PlaceMarker(at, kind, needs_text)) => {
+                if needs_text {
+                    self.text_popup = Some(at);
+                    self.text_popup_marker = Some(kind);
+                } else {
+                    self.drawings
+                        .push(Drawn::Marker(at, kind, String::new()));
+                }
+            }
             Some(DrawAction::PlaceText(at)) => {
                 self.text_popup = Some(at);
             }
-            Some(DrawAction::PlaceIcon(at)) => self.drawings.push(Drawn::Icon(at)),
+            Some(DrawAction::PlaceIcon(at, glyph)) => {
+                self.drawings.push(Drawn::Emoji(at, glyph))
+            }
             Some(DrawAction::EraseAt(p, x_span, y_span)) => {
                 // Remove the nearest drawing (distance normalized by span).
                 let dist = |q: [f64; 2]| {
@@ -4041,6 +5072,21 @@ impl AppState {
                         | Drawn::GannSquare(a, b)
                         | Drawn::GannFan(a, b) => vec![*a, *b],
                         Drawn::Pattern(pts, _) => pts.clone(),
+                        Drawn::Shape(pts, _) => pts.clone(),
+                        Drawn::Highlight(pts) => pts.clone(),
+                        Drawn::Marker(at, _, _) => vec![*at],
+                        Drawn::Emoji(at, _) => vec![*at],
+                        Drawn::LongPosition(pts)
+                        | Drawn::ShortPosition(pts)
+                        | Drawn::Sector(pts) => pts.to_vec(),
+                        Drawn::PositionForecast(a, b)
+                        | Drawn::BarsPattern(a, b)
+                        | Drawn::GhostFeed(a, b)
+                        | Drawn::FixedRangeVp(a, b)
+                        | Drawn::PriceRange(a, b)
+                        | Drawn::DateRange(a, b)
+                        | Drawn::DatePriceRange(a, b) => vec![*a, *b],
+                        Drawn::AnchoredVwap(a) | Drawn::AnchoredVp(a) => vec![*a],
                         Drawn::Brush(pts) => pts.clone(),
                         Drawn::TextNote(at, _) => vec![*at],
                         Drawn::Icon(at) => vec![*at],
@@ -4060,6 +5106,10 @@ impl AppState {
                     }
                 }
             }
+            Some(DrawAction::MeasureClick(p)) => match self.pending_measure.take() {
+                None => self.pending_measure = Some(p),
+                Some(start) => self.drawings.push(Drawn::Measure(start, p)),
+            },
             Some(DrawAction::ZoomTo(a, b)) => {
                 self.zoom_bounds = Some((a, b));
             }
@@ -4075,11 +5125,20 @@ impl AppState {
                     | Tool::FibChannel
                     | Tool::TrendFibTime
                     | Tool::FibWedge
-                    | Tool::Pitchfan => Some(3),
+                    | Tool::Pitchfan
+                    | Tool::LongPosition
+                    | Tool::ShortPosition
+                    | Tool::Sector => Some(3),
                     Tool::Disjoint => Some(4),
-                    other => pattern_kind(other).map(|k| k.points_needed()),
+                    other => pattern_kind(other)
+                        .map(|k| k.points_needed())
+                        .or_else(|| shape_kind(other).map(|k| k.points_needed())),
                 };
-                if tool == Tool::HRay {
+                if tool == Tool::AnchoredVwap {
+                    self.drawings.push(Drawn::AnchoredVwap(p));
+                } else if tool == Tool::AnchoredVp {
+                    self.drawings.push(Drawn::AnchoredVp(p));
+                } else if tool == Tool::HRay {
                     self.drawings.push(Drawn::HRay(p));
                 } else if tool == Tool::Crossline {
                     self.drawings.push(Drawn::Crossline(p));
@@ -4103,6 +5162,13 @@ impl AppState {
                             }
                             Tool::FibWedge => Drawn::FibWedge([pts[0], pts[1], pts[2]]),
                             Tool::Pitchfan => Drawn::Pitchfan([pts[0], pts[1], pts[2]]),
+                            Tool::LongPosition => {
+                                Drawn::LongPosition([pts[0], pts[1], pts[2]])
+                            }
+                            Tool::ShortPosition => {
+                                Drawn::ShortPosition([pts[0], pts[1], pts[2]])
+                            }
+                            Tool::Sector => Drawn::Sector([pts[0], pts[1], pts[2]]),
                             Tool::Disjoint => {
                                 Drawn::Disjoint([pts[0], pts[1], pts[2], pts[3]])
                             }
@@ -4120,10 +5186,13 @@ impl AppState {
                             ),
                             other => match pattern_kind(other) {
                                 Some(kind) => Drawn::Pattern(pts.clone(), kind),
-                                None => Drawn::Pitchfork(
-                                    [pts[0], pts[1], pts[2]],
-                                    PitchforkKind::Andrews,
-                                ),
+                                None => match shape_kind(other) {
+                                    Some(kind) => Drawn::Shape(pts.clone(), kind),
+                                    None => Drawn::Pitchfork(
+                                        [pts[0], pts[1], pts[2]],
+                                        PitchforkKind::Andrews,
+                                    ),
+                                },
                             },
                         };
                         self.drawings.push(drawn);
@@ -4151,6 +5220,17 @@ impl AppState {
                                 Tool::GannSquareFixed => Drawn::GannSquareFixed(start, p),
                                 Tool::GannSquare => Drawn::GannSquare(start, p),
                                 Tool::GannFan => Drawn::GannFan(start, p),
+                                Tool::PositionForecast => {
+                                    Drawn::PositionForecast(start, p)
+                                }
+                                Tool::BarsPattern => Drawn::BarsPattern(start, p),
+                                Tool::GhostFeed => Drawn::GhostFeed(start, p),
+                                Tool::FixedRangeVp => Drawn::FixedRangeVp(start, p),
+                                Tool::PriceRange => Drawn::PriceRange(start, p),
+                                Tool::DateRange => Drawn::DateRange(start, p),
+                                Tool::DatePriceRange => {
+                                    Drawn::DatePriceRange(start, p)
+                                }
                                 _ => Drawn::Trend(start, p),
                             };
                             self.drawings.push(drawn);

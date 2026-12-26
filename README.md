@@ -42,6 +42,11 @@ cargo build --release
 - Click any symbol in the sidebar to load its chart
 - Price line chart + RSI(14) chart with 30/70 levels
 - TradingView-style scaling: wheel over the chart or date axis scales time, wheel over the price axis scales price; drag an axis to scale it, double-click an axis to reset it. Indicator panes share the time axis.
+- Icons panel with Emojis/Stickers/Icons tabs and category row; click an emoji then click the chart to place it
+- Measure tool TradingView style: Shift+click anywhere (or Measure tool), blue box with change, percent and bars
+- Forecasting menu: Long/Short position (entry/target/stop, R:R), Position forecast, Bars pattern, Ghost feed, Sector; Anchored VWAP, Fixed range/Anchored volume profile (POC highlighted); Price/Date/Date+price range measurers
+- Brush menu: Brush, Highlighter, Arrow marker, Arrow, Arrow mark up/down; Rectangle, Rotated rectangle, Path, Circle, Ellipse, Polyline, Triangle, Arc, Curve, Double curve
+- Text menu: Text, Note, Price note, Pin, Table, Callout, Comment, Price label, Signpost, Flag mark, Image, Post, Idea
 - Patterns menu: XABCD, Cypher, Head and shoulders (neckline), ABCD, Triangle, Three drives; Elliott impulse/correction/triangle/double combo/triple combo with wave labels; Cyclic lines, Time cycles, Sine line
 - Indicator sub-panels (Volume/RSI/MACD/Stochastic/CCI/OBV/ATR) auto-fit the window height with the price chart
 - Drawings persist per symbol in `drawings.json` beside the app (date-anchored, restored on reopen; trash/eraser updates the file)
