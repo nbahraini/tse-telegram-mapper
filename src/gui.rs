@@ -130,6 +130,9 @@ enum Tool {
     PriceRange,
     DateRange,
     DatePriceRange,
+    VolumeRange,
+    MultiMeasure,
+    VolatilityMeasure,
     Highlighter,
     ArrowMarker,
     Arrow,
@@ -289,7 +292,7 @@ enum MarkerKind {
     Idea,
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 enum Drawn {
     HLine(f64),
     VLine(f64),
@@ -339,6 +342,8 @@ enum Drawn {
     Shape(Vec<[f64; 2]>, ShapeKind),
     Marker([f64; 2], MarkerKind, String),
     Emoji([f64; 2], String),
+    MeasureMode([f64; 2], [f64; 2], u8),
+    MultiMeasure(Vec<[f64; 2]>),
     Brush(Vec<[f64; 2]>),
     TextNote([f64; 2], String),
     Icon([f64; 2]),
@@ -408,6 +413,9 @@ pub struct AppState {
     icon_category: usize,
     selected_emoji: String,
     pending_measure: Option<[f64; 2]>,
+    undo_stack: Vec<Vec<Drawn>>,
+    redo_stack: Vec<Vec<Drawn>>,
+    prev_drawings: Vec<Drawn>,
     right_panel: RightPanel,
     range: Option<usize>,
     reset_view: bool,
@@ -501,6 +509,9 @@ impl Default for AppState {
             icon_category: 0,
             selected_emoji: "😀".to_string(),
             pending_measure: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            prev_drawings: Vec::new(),
             right_panel: RightPanel::None,
             range: None,
             reset_view: false,
@@ -1206,39 +1217,109 @@ fn marker_kind(tool: Tool) -> Option<(MarkerKind, bool)> {
         _ => return None,
     })
 }
-fn draw_measure(plot_ui: &mut egui_plot::PlotUi, a: [f64; 2], b: [f64; 2]) {
-    let blue = egui::Color32::from_rgb(41, 98, 255);
+fn draw_measure(
+    plot_ui: &mut egui_plot::PlotUi,
+    a: [f64; 2],
+    b: [f64; 2],
+    bars: &[crate::market::Bar],
+    mode: u8,
+) {
+    let change = b[1] - a[1];
+    let blue = if change > 0.0 {
+        egui::Color32::from_rgb(8, 153, 129)
+    } else if change < 0.0 {
+        egui::Color32::from_rgb(242, 54, 69)
+    } else {
+        egui::Color32::from_rgb(41, 98, 255)
+    };
     let rect = vec![a, [b[0], a[1]], b, [a[0], b[1]]];
     plot_ui.polygon(
         egui_plot::Polygon::new(PlotPoints::from(rect))
-            .fill_color(egui::Color32::from_rgba_unmultiplied(41, 98, 255, 45))
+            .fill_color(egui::Color32::from_rgba_unmultiplied(
+                blue.r(),
+                blue.g(),
+                blue.b(),
+                40,
+            ))
             .stroke(egui::Stroke::new(1.0, blue)),
     );
-    // Cross arrows through the centre.
     let cx = (a[0] + b[0]) / 2.0;
     let cy = (a[1] + b[1]) / 2.0;
-    plot_ui.line(
-        Line::new(PlotPoints::from(vec![[cx, a[1]], [cx, b[1]]])).color(blue),
-    );
-    plot_ui.line(
-        Line::new(PlotPoints::from(vec![[a[0], cy], [b[0], cy]])).color(blue),
-    );
-    let change = b[1] - a[1];
+    plot_ui.line(Line::new(PlotPoints::from(vec![[cx, a[1]], [cx, b[1]]])).color(blue));
+    plot_ui.line(Line::new(PlotPoints::from(vec![[a[0], cy], [b[0], cy]])).color(blue));
     let pct = if a[1] != 0.0 { change / a[1] * 100.0 } else { 0.0 };
-    let bars_n = (b[0] - a[0]).abs().round() as i64;
+    let lo = (a[0].min(b[0]).round() as i64).max(0) as usize;
+    let hi = ((a[0].max(b[0]).round() as i64).max(0) as usize).min(bars.len());
+    let slice = if lo < hi { &bars[lo..hi] } else { &[] };
+    let bars_n = slice.len();
+    let mut label = format!(
+        "{:+} ({:+.2}%)
+{} bars",
+        fmt_num(change),
+        pct,
+        bars_n
+    );
+    if mode == 1 {
+        let total: f64 = slice.iter().map(|x| x.volume).sum();
+        let avg = if bars_n > 0 { total / bars_n as f64 } else { 0.0 };
+        let maxv = slice.iter().map(|x| x.volume).fold(0.0, f64::max);
+        label = format!(
+            "Volume {}
+avg {} · max {}",
+            fmt_num(total),
+            fmt_num(avg),
+            fmt_num(maxv)
+        );
+    } else if mode == 2 && bars_n > 1 {
+        let hi_p = slice.iter().map(|x| x.high).fold(f64::MIN, f64::max);
+        let lo_p = slice.iter().map(|x| x.low).fold(f64::MAX, f64::min);
+        let atr: f64 = slice
+            .windows(2)
+            .map(|w| {
+                (w[1].high - w[1].low)
+                    .max((w[1].high - w[0].close).abs())
+                    .max((w[1].low - w[0].close).abs())
+            })
+            .sum::<f64>()
+            / (bars_n - 1) as f64;
+        let rets: Vec<f64> = slice
+            .windows(2)
+            .filter(|w| w[0].close > 0.0)
+            .map(|w| (w[1].close / w[0].close).ln())
+            .collect();
+        let mean = rets.iter().sum::<f64>() / rets.len().max(1) as f64;
+        let sd = (rets.iter().map(|r| (r - mean).powi(2)).sum::<f64>()
+            / rets.len().max(1) as f64)
+            .sqrt()
+            * 100.0;
+        label = format!(
+            "Range {} ({:.2}%)
+ATR {} · σ {:.2}%/bar",
+            fmt_num(hi_p - lo_p),
+            if lo_p > 0.0 { (hi_p - lo_p) / lo_p * 100.0 } else { 0.0 },
+            fmt_num(atr),
+            sd
+        );
+    } else if bars_n > 0 {
+        let hi_p = slice.iter().map(|x| x.high).fold(f64::MIN, f64::max);
+        let lo_p = slice.iter().map(|x| x.low).fold(f64::MAX, f64::min);
+        label = format!(
+            "{:+} ({:+.2}%) {}
+{} bars · H {} L {}",
+            fmt_num(change),
+            pct,
+            fmt_num(change.abs()),
+            bars_n,
+            fmt_num(hi_p),
+            fmt_num(lo_p)
+        );
+    }
     plot_ui.text(Text::new(
         PlotPoint::new(cx, a[1].max(b[1])),
-        egui::RichText::new(format!(
-            "{} ({:.2}%) {}
-{} bars",
-            fmt_num(change.abs()),
-            pct.abs(),
-            fmt_num(change.abs()),
-            bars_n
-        ))
-        .color(egui::Color32::WHITE)
-        .background_color(blue)
-        .strong(),
+        egui::RichText::new(label)
+            .color(egui::Color32::WHITE)
+            .background_color(blue)
+            .strong(),
     ));
 }
 
@@ -1325,6 +1406,15 @@ fn shift_drawings(drawings: &mut [Drawn], dx: f64) {
             Drawn::TextNote(at, _) => shift_pt(at, dx),
             Drawn::Marker(at, _, _) => shift_pt(at, dx),
             Drawn::Emoji(at, _) => shift_pt(at, dx),
+            Drawn::MeasureMode(a, b, _) => {
+                shift_pt(a, dx);
+                shift_pt(b, dx);
+            }
+            Drawn::MultiMeasure(pts) => {
+                for p in pts.iter_mut() {
+                    shift_pt(p, dx);
+                }
+            }
             Drawn::Pitchfork(pts, _)
             | Drawn::ParallelChannel(pts)
             | Drawn::FlatTopBottom(pts)
@@ -1740,6 +1830,49 @@ impl eframe::App for AppState {
                     let _ = std::fs::write(drawings_path(), text);
                 }
             }
+        }
+        // Undo/redo: snapshot drawings whenever they change.
+        if self.drawings != self.prev_drawings {
+            if !self.prev_drawings.is_empty() || !self.undo_stack.is_empty() {
+                self.undo_stack.push(self.prev_drawings.clone());
+                if self.undo_stack.len() > 100 {
+                    self.undo_stack.remove(0);
+                }
+            }
+            self.prev_drawings = self.drawings.clone();
+        }
+        let (ctrl_z, ctrl_y) = ctx.input(|i| {
+            (
+                i.modifiers.command && i.key_pressed(egui::Key::Z) && !i.modifiers.shift,
+                (i.modifiers.command && i.key_pressed(egui::Key::Y))
+                    || (i.modifiers.command
+                        && i.modifiers.shift
+                        && i.key_pressed(egui::Key::Z)),
+            )
+        });
+        if ctrl_z && !self.lock_drawings {
+            if let Some(prev) = self.undo_stack.pop() {
+                self.redo_stack.push(self.drawings.clone());
+                self.drawings = prev;
+                self.prev_drawings = self.drawings.clone();
+                self.pending = None;
+                self.pending_points.clear();
+                self.pending_measure = None;
+            }
+        }
+        if ctrl_y && !self.lock_drawings {
+            if let Some(next) = self.redo_stack.pop() {
+                self.undo_stack.push(self.drawings.clone());
+                self.drawings = next;
+                self.prev_drawings = self.drawings.clone();
+            }
+        }
+        if self.tool == Tool::MultiMeasure
+            && ctx.input(|i| i.key_pressed(egui::Key::Enter))
+            && self.pending_points.len() >= 2
+        {
+            let pts = std::mem::take(&mut self.pending_points);
+            self.drawings.push(Drawn::MultiMeasure(pts));
         }
         // TradingView Alt shortcuts for line tools.
         ctx.input(|i| {
@@ -2175,6 +2308,15 @@ impl eframe::App for AppState {
                     ("CONTENT", "Image", Tool::ImageMark, ""),
                     ("", "Post", Tool::PostMark, ""),
                     ("", "Idea", Tool::IdeaMark, ""),
+                ],
+                "measure" => &[
+                    ("MEASURE", "Ruler / Measure", Tool::Measure, "Shift + Click"),
+                    ("", "Price range", Tool::PriceRange, ""),
+                    ("", "Date range", Tool::DateRange, ""),
+                    ("", "Date and price range", Tool::DatePriceRange, ""),
+                    ("", "Volume range", Tool::VolumeRange, ""),
+                    ("", "Volatility measure", Tool::VolatilityMeasure, ""),
+                    ("", "Multi-point measure (Enter to finish)", Tool::MultiMeasure, ""),
                 ],
                 "lines" => &[
                     ("", "Horizontal line", Tool::HLine, "Alt + H"),
@@ -4590,7 +4732,38 @@ impl AppState {
                                 .push(plot_ui.screen_from_plot(PlotPoint::new(at[0], at[1])));
                         }
                         Drawn::Measure(a, b) => {
-                            draw_measure(plot_ui, *a, *b);
+                            draw_measure(plot_ui, *a, *b, bars, 0);
+                        }
+                        Drawn::MeasureMode(a, b, mode) => {
+                            draw_measure(plot_ui, *a, *b, bars, *mode);
+                        }
+                        Drawn::MultiMeasure(pts) => {
+                            plot_ui.line(
+                                Line::new(PlotPoints::from(pts.clone()))
+                                    .color(egui::Color32::from_rgb(41, 98, 255))
+                                    .width(1.6),
+                            );
+                            let mut total_pct = 0.0;
+                            for w in pts.windows(2) {
+                                if w[0][1] != 0.0 {
+                                    total_pct +=
+                                        (w[1][1] - w[0][1]) / w[0][1] * 100.0;
+                                }
+                            }
+                            if let Some(last) = pts.last() {
+                                plot_ui.text(Text::new(
+                                    PlotPoint::new(last[0], last[1]),
+                                    egui::RichText::new(format!(
+                                        "{} points · {:+.2}% cumulative",
+                                        pts.len(),
+                                        total_pct
+                                    ))
+                                    .color(egui::Color32::WHITE)
+                                    .background_color(egui::Color32::from_rgb(
+                                        41, 98, 255,
+                                    )),
+                                ));
+                            }
                         }
                     }
                 }
@@ -4728,7 +4901,7 @@ impl AppState {
                             }
                         }
                         _ if pending_measure.is_some() => {
-                            draw_measure(plot_ui, pending_measure.unwrap(), snapped);
+                            draw_measure(plot_ui, pending_measure.unwrap(), snapped, bars, 0);
                         }
                         Tool::Brush | Tool::Highlighter => {
                             if brush_current.len() > 1 {
@@ -4879,6 +5052,9 @@ impl AppState {
                                         | Tool::PriceRange
                                         | Tool::DateRange
                                         | Tool::DatePriceRange
+                                        | Tool::VolumeRange
+                                        | Tool::VolatilityMeasure
+                                        | Tool::MultiMeasure
                                         | Tool::Arrow
                                         | Tool::RotatedRect
                                         | Tool::PathShape
@@ -5076,6 +5252,8 @@ impl AppState {
                         Drawn::Highlight(pts) => pts.clone(),
                         Drawn::Marker(at, _, _) => vec![*at],
                         Drawn::Emoji(at, _) => vec![*at],
+                        Drawn::MeasureMode(a, b, _) => vec![*a, *b],
+                        Drawn::MultiMeasure(pts) => pts.clone(),
                         Drawn::LongPosition(pts)
                         | Drawn::ShortPosition(pts)
                         | Drawn::Sector(pts) => pts.to_vec(),
@@ -5230,6 +5408,12 @@ impl AppState {
                                 Tool::DateRange => Drawn::DateRange(start, p),
                                 Tool::DatePriceRange => {
                                     Drawn::DatePriceRange(start, p)
+                                }
+                                Tool::VolumeRange => {
+                                    Drawn::MeasureMode(start, p, 1)
+                                }
+                                Tool::VolatilityMeasure => {
+                                    Drawn::MeasureMode(start, p, 2)
                                 }
                                 _ => Drawn::Trend(start, p),
                             };
