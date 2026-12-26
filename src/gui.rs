@@ -357,6 +357,8 @@ enum DrawAction {
     AddHighlight(Vec<[f64; 2]>),
     PlaceMarker([f64; 2], MarkerKind, bool),
     MeasureClick([f64; 2]),
+    MeasureDragStart([f64; 2]),
+    MeasureDragEnd([f64; 2]),
     PlaceText([f64; 2]),
     PlaceIcon([f64; 2], String),
     ZoomTo([f64; 2], [f64; 2]),
@@ -416,6 +418,7 @@ pub struct AppState {
     undo_stack: Vec<Vec<Drawn>>,
     redo_stack: Vec<Vec<Drawn>>,
     prev_drawings: Vec<Drawn>,
+    measure_dragging: bool,
     right_panel: RightPanel,
     range: Option<usize>,
     reset_view: bool,
@@ -512,6 +515,7 @@ impl Default for AppState {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             prev_drawings: Vec::new(),
+            measure_dragging: false,
             right_panel: RightPanel::None,
             range: None,
             reset_view: false,
@@ -3424,6 +3428,7 @@ impl AppState {
         let drawings = &self.drawings;
         let selected_emoji = self.selected_emoji.clone();
         let pending_measure = self.pending_measure;
+        let measure_dragging = self.measure_dragging;
 
         let highs = self.highs();
         let lows = self.lows();
@@ -3481,16 +3486,19 @@ impl AppState {
             .height(self.price_h)
             .allow_scroll(false)
             .allow_zoom(false)
-            .allow_drag(matches!(
-                tool,
+            .allow_drag(
+                !ui.ctx().input(|i| i.modifiers.shift)
+                    && matches!(
+                        tool,
                 Tool::Cursor
                     | Tool::Crosshair
                     | Tool::HCursor
                     | Tool::VCursor
                     | Tool::Dot
                     | Tool::Demonstration
-                    | Tool::Magic
-            ))
+                        | Tool::Magic
+                    ),
+            )
             // Drawings/crosshair must never rescale the chart (TradingView
             // behaviour); bounds come from reset/wheel/drag/zoom only.
             .auto_bounds(egui::Vec2b { x: false, y: false })
@@ -4772,6 +4780,21 @@ impl AppState {
                 if let Some(coord) = plot_ui.pointer_coordinate() {
                     let raw = [coord.x, coord.y];
                     let snapped = snap_point(bars, raw, magnet);
+                    // Press-and-hold drag measure (Shift+drag or Measure tool).
+                    {
+                        let (shift, down, released) = plot_ui.ctx().input(|i| {
+                            (
+                                i.modifiers.shift,
+                                i.pointer.primary_down(),
+                                i.pointer.primary_released(),
+                            )
+                        });
+                        if (shift || tool == Tool::Measure) && down && !measure_dragging {
+                            action = Some(DrawAction::MeasureDragStart(snapped));
+                        } else if measure_dragging && released {
+                            action = Some(DrawAction::MeasureDragEnd(snapped));
+                        }
+                    }
                     match tool {
                         Tool::Crosshair
                         | Tool::HCursor
@@ -4818,6 +4841,15 @@ impl AppState {
                                         )),
                                 ));
                             }
+                        }
+                        _ if pending_measure.is_some() => {
+                            draw_measure(
+                                plot_ui,
+                                pending_measure.unwrap(),
+                                snapped,
+                                bars,
+                                0,
+                            );
                         }
                         Tool::TrendLine
                         | Tool::Ray
@@ -5288,6 +5320,18 @@ impl AppState {
                 None => self.pending_measure = Some(p),
                 Some(start) => self.drawings.push(Drawn::Measure(start, p)),
             },
+            Some(DrawAction::MeasureDragStart(p)) => {
+                self.pending_measure = Some(p);
+                self.measure_dragging = true;
+            }
+            Some(DrawAction::MeasureDragEnd(p)) => {
+                self.measure_dragging = false;
+                if let Some(start) = self.pending_measure.take() {
+                    if (p[0] - start[0]).abs() > 0.5 || (p[1] - start[1]).abs() > 0.0 {
+                        self.drawings.push(Drawn::Measure(start, p));
+                    }
+                }
+            }
             Some(DrawAction::ZoomTo(a, b)) => {
                 self.zoom_bounds = Some((a, b));
             }
